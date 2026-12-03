@@ -1,0 +1,16 @@
+{
+  "name": "buzzboard",
+  "version": "1.0.0",
+  "description": "Self-hosted trivia board maker and live game with phone buzzers. Zero dependencies.",
+  "private": true,
+  "type": "commonjs",
+  "main": "server.js",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#141633">
+<title>Buzzboard</title>
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/phone.css">
+</head>
+<body class="theme-default phone play">
+<div class="play-app">
+  <div class="play-banner" id="banner" role="status">Reconnecting...</div>
+  <main class="play-main" id="main" aria-live="polite"></main>
+  <footer class="play-foot">
+    <span id="foot-avatar"></span>
+    <span class="name truncate" id="foot-name"></span>
+    <span class="score points" id="foot-score">0</span>
+    <button class="btn btn-ghost btn-icon" id="mute-btn" type="button" aria-label="Sound on">Sound</button>
+    <button class="btn btn-ghost btn-icon" id="leave-btn" type="button" aria-label="Leave game">Leave</button>
+  </footer>
+</div>
+<script type="module" src="/js/play.js"></script>
+</body>
+</html>

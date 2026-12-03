@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Buzzboard - host</title>
+  <link rel="stylesheet" href="/css/base.css">
+  <link rel="stylesheet" href="/css/host.css">
+  <script src="/vendor/qrcode.js"></script>
+  <script type="module" src="/js/host.js"></script>
+</head>
+<body class="theme-default hb-body">
+  <!-- Setup: loading, resume prompt, mode chooser, errors -->
+  <section id="setup" class="hb-setup" aria-live="polite">
+    <div class="hb-setup-inner">
+      <div id="setupBrand" class="hb-setup-brand"></div>
+      <h1 id="setupTitle" class="hb-setup-title">Getting the stage ready...</h1>
+      <div id="setupBody" class="hb-setup-body"><span class="spinner" aria-hidden="true"></span></div>
+    </div>
+  </section>
+
+  <!-- Live game -->
+  <div id="app" class="hb-app hidden">
+    <header id="topbar" class="hb-top">
+      <div class="hb-top-left">
+        <span id="brand" class="hb-brand"></span>
+        <span id="gameTitle" class="hb-title truncate"></span>
+      </div>
+      <div class="hb-top-mid">
+        <nav id="roundTabs" class="round-tabs hb-tabs" aria-label="Rounds"></nav>
+        <span id="pickerTag" class="hb-picker-tag hidden"></span>
+      </div>
+      <div class="hb-top-right">
+        <span id="statusPill" class="status-pill is-warn hidden">Reconnecting...</span>
+        <span id="boardActions" class="row gap-2"></span>
+        <button id="playersBtn" type="button" class="btn btn-ghost btn-sm hb-count" title="Teams"></button>
+        <button id="muteBtn" type="button" class="btn btn-ghost btn-sm btn-icon" title="Mute (M)" aria-label="Mute"></button>
+        <button id="fullBtn" type="button" class="btn btn-ghost btn-sm btn-icon" title="Fullscreen (F)" aria-label="Fullscreen"></button>
+        <div class="hb-more-wrap">
+          <button id="moreBtn" type="button" class="btn btn-ghost btn-sm btn-icon" title="More" aria-label="More options" aria-haspopup="true" aria-expanded="false"></button>
+          <div id="moreMenu" class="hb-menu hidden" role="menu"></div>
+        </div>
+      </div>
+    </header>
+
+    <main id="stage" class="hb-stage">
+      <div id="board" class="board hb-board"></div>
+    </main>
+
+    <footer id="scores" class="hb-scores" aria-label="Scores"></footer>
+
+    <section id="lobby" class="hb-overlay hb-lobby hidden"></section>
+    <section id="intro" class="hb-overlay hb-intro hidden"></section>
+    <section id="cardLayer" class="hb-layer hb-card-layer hidden"></section>
+    <section id="finalLayer" class="hb-layer hb-final hidden"></section>
+    <section id="results" class="hb-overlay hb-results hidden"></section>
+    <section id="joinOverlay" class="hb-overlay hb-join-overlay hidden"></section>
+  </div>
+</body>
+</html>

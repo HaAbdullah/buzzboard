@@ -1,0 +1,14 @@
+# Not deployed to Vercel. data/games IS deployed: vercel.json bundles it into the function (includeFiles)
+# and it is imported into Redis on first use.
+tests/
+data/uploads/
+*.md
+!README.md
+start.bat
+*.log
+*.tmp
+*.bak
+scratch*/
+.env
+.env.*
+node_modules/

@@ -1,0 +1,35 @@
+.home { padding-bottom: 60px; }
+.home-brand { text-decoration: none; color: inherit; font-size: 1.4rem; }
+.hero { text-align: center; padding: 36px 0 40px; max-width: 760px; margin: 0 auto; }
+.hero-title { font-size: clamp(2rem, 6vw, 3.4rem); font-weight: 900; letter-spacing: -.02em; margin-bottom: 12px; }
+.hero-accent { color: var(--amber); display: inline-block; }
+.hero-sub { font-size: 1.15rem; color: var(--on-stage-soft); margin-bottom: 22px; }
+.hero-actions { justify-content: center; }
+.hero-lan { margin-top: 18px; color: var(--on-stage-soft); }
+.hero-lan strong { color: var(--on-stage); font-weight: 800; }
+.section-title { font-size: 1.5rem; margin: 0; }
+
+.games-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 18px; }
+.game-card { display: flex; flex-direction: column; gap: 12px; padding: 18px; animation: gamePop .35s var(--ease-pop) both; animation-delay: calc(var(--i, 0) * 45ms); }
+@keyframes gamePop { from { opacity: 0; transform: translateY(12px) scale(.97); } to { opacity: 1; transform: none; } }
+.game-card h3 { font-size: 1.3rem; margin: 0; word-break: break-word; }
+.game-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: .85rem; color: var(--text-soft); }
+.game-meta .badge { background: var(--paper-2); color: var(--text); }
+.game-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: auto; }
+.game-actions .btn-play { grid-column: 1 / -1; }
+.game-more { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: .85rem; }
+.game-more button, .game-more a { background: none; border: 0; padding: 4px 0; color: var(--text-soft); font-weight: 700; text-decoration: underline; cursor: pointer; }
+.game-more button:hover, .game-more a:hover { color: var(--text); }
+.game-more .danger:hover { color: var(--coral-dark); }
+.theme-tag { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: linear-gradient(135deg, #141633, #23265a); border: 2px solid var(--amber); }
+.theme-tag.winter { background: linear-gradient(135deg, #24396b, #c8203f); }
+
+.empty { text-align: center; padding: 40px 20px; border: 3px dashed rgba(255,255,255,.2); border-radius: var(--radius-lg); }
+.empty svg { width: 72px; margin: 0 auto 10px; }
+.empty h3 { font-size: 1.4rem; }
+.empty p { color: var(--on-stage-soft); }
+@media (prefers-reduced-motion: reduce) { .game-card { animation: none; } }
+
+/* hosted site: sign-in state */
+.home-account { display: inline-flex; gap: 8px; flex-wrap: wrap; }
+.home-account.hidden { display: none; }

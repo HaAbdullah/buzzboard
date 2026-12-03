@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Host sign in - Buzzboard</title>
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/login.css">
+</head>
+<body class="theme-default">
+<main class="login-wrap">
+  <a href="/" class="login-brand" id="brand" aria-label="Buzzboard home"></a>
+  <section class="card login-card" aria-live="polite">
+    <h1 id="title">Host sign in</h1>
+    <p class="muted" id="intro"><span class="spinner"></span> Checking...</p>
+    <form id="form" class="stack hidden" autocomplete="on" novalidate>
+      <input type="text" name="username" value="Buzzboard host" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true" readonly>
+      <div class="field" id="f-current">
+        <label class="field-label" for="current">Current passcode</label>
+        <input class="input" id="current" type="password" autocomplete="current-password" maxlength="64">
+      </div>
+      <div class="field" id="f-pass">
+        <label class="field-label" for="pass" id="pass-label">Host passcode</label>
+        <input class="input" id="pass" type="password" autocomplete="current-password" maxlength="64">
+        <span class="field-hint hidden" id="pass-hint">8 to 64 characters. Anyone with it can edit your games and start new ones.</span>
+      </div>
+      <div class="field" id="f-confirm">
+        <label class="field-label" for="confirm">Type it again</label>
+        <input class="input" id="confirm" type="password" autocomplete="new-password" maxlength="64">
+      </div>
+      <div class="field-error" id="error" role="alert"></div>
+      <button class="btn btn-primary btn-lg btn-block" type="submit" id="submit">Sign in</button>
+    </form>
+    <p class="small login-foot"><a href="/join">Joining a game? Enter the code here.</a></p>
+  </section>
+</main>
+<script type="module" src="/js/login.js"></script>
+</body>
+</html>

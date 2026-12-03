@@ -1,0 +1,8 @@
+/* Host sign-in page (hosted site only). */
+.login-wrap { min-height: 100vh; min-height: 100dvh; max-width: 440px; margin: 0 auto; padding: 32px 18px; display: flex; flex-direction: column; justify-content: center; gap: 20px; }
+.login-brand { text-align: center; font-size: 1.6rem; text-decoration: none; color: inherit; }
+.login-card { padding: 26px 24px; display: flex; flex-direction: column; gap: 14px; }
+.login-card h1 { font-size: 1.6rem; margin: 0; }
+.login-card p { margin: 0; }
+.login-foot { text-align: center; margin-top: 4px; }
+.login-foot a { color: var(--text-soft); font-weight: 700; }

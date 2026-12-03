@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#141633">
+<title>Join a game - Buzzboard</title>
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/phone.css">
+</head>
+<body class="theme-default phone">
+<main class="join-wrap">
+  <div class="join-brand" id="brand"></div>
+  <div class="steps" id="steps" aria-hidden="true"><i class="on"></i><i></i><i></i></div>
+
+  <section class="step is-on" id="step-code" aria-labelledby="h-code">
+    <h1 id="h-code">Join a game</h1>
+    <p>Type the 4-digit code you see on the big screen.</p>
+    <div class="code-wrap">
+      <div class="code-boxes" id="code-boxes" aria-hidden="true"><div class="code-box"></div><div class="code-box"></div><div class="code-box"></div><div class="code-box"></div></div>
+      <input class="code-hidden" id="code-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="4-digit game code" autofocus>
+    </div>
+    <div class="form-error" id="code-error" role="alert"></div>
+    <div id="resume" class="resume-box hidden"></div>
+  </section>
+
+  <section class="step" id="step-photo" aria-labelledby="h-photo">
+    <h1 id="h-photo">Add a team picture</h1>
+    <p>Joining <span class="game-name" id="game-name1"></span>. A picture is optional.</p>
+    <div id="photo-now" class="avatar photo-preview"></div>
+    <label class="btn btn-primary btn-lg btn-block file-btn">Take a photo
+      <input type="file" accept="image/*" capture="user" id="file-camera">
+    </label>
+    <label class="btn btn-lg btn-block file-btn">Upload a picture
+      <input type="file" accept="image/*" id="file-upload">
+    </label>
+    <button class="link-btn" type="button" id="skip-photo">Skip for now</button>
+    <button class="link-btn" type="button" data-back="code">Use a different code</button>
+  </section>
+
+  <section class="step" id="step-name" aria-labelledby="h-name">
+    <h1 id="h-name">Name your team</h1>
+    <p>Joining <span class="game-name" id="game-name2"></span></p>
+    <div id="photo-final" class="avatar photo-preview"></div>
+    <form id="name-form" class="stack gap-3" autocomplete="off">
+      <div class="field">
+        <label class="sr-only" for="name-input">Team name</label>
+        <input class="input name-input" id="name-input" maxlength="24" placeholder="Team name" enterkeyhint="go" autocomplete="off">
+      </div>
+      <div class="form-error" id="name-error" role="alert"></div>
+      <button class="btn btn-primary btn-xl btn-block" type="submit" id="join-submit">Join the game</button>
+    </form>
+    <button class="link-btn" type="button" data-back="photo">Change picture</button>
+  </section>
+</main>
+<script type="module" src="/js/join.js"></script>
+</body>
+</html>

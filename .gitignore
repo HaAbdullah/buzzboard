@@ -1,0 +1,10 @@
+node_modules/
+*.log
+*.tmp
+# Uploaded media and user games stay local. Remove these lines to commit them.
+data/uploads/*
+!data/uploads/.gitkeep
+
+# Boards stay on this machine (they can hold names and answers). Import them on the hosted site instead.
+data/games/*
+!data/games/.gitkeep

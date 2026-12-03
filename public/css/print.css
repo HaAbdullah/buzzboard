@@ -1,0 +1,30 @@
+* { box-sizing: border-box; }
+body { margin: 0; background: #eee; color: #000; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+.toolbar { display: flex; justify-content: space-between; align-items: center; padding: 10px 24px; background: #141633; }
+.toolbar a { color: #ffb627; font-weight: 700; }
+.toolbar button { background: #ffb627; color: #141633; border: 0; border-radius: 10px; padding: 8px 22px; font: inherit; font-weight: 800; cursor: pointer; }
+main { max-width: 900px; margin: 18px auto; background: #fff; padding: 28px 34px; }
+h1 { font-size: 26px; margin: 0 0 2px; }
+.sub { color: #444; margin-bottom: 18px; }
+h2 { font-size: 20px; margin: 26px 0 4px; padding-bottom: 4px; border-bottom: 2px solid #000; }
+h3 { font-size: 16px; margin: 16px 0 6px; page-break-after: avoid; break-after: avoid; }
+table { width: 100%; border-collapse: collapse; margin-bottom: 8px; page-break-inside: auto; }
+tr { page-break-inside: avoid; }
+th, td { border: 1px solid #000; padding: 5px 8px; vertical-align: top; text-align: left; }
+th { background: #eee; font-size: 12px; text-transform: none; }
+td.pts { width: 56px; font-weight: 700; text-align: right; white-space: nowrap; }
+td.tl { width: 62px; white-space: nowrap; }
+td.notes { width: 130px; font-size: 12px; }
+.dd { font-weight: 800; border: 1.5px solid #000; border-radius: 4px; padding: 0 4px; font-size: 11px; }
+.empty-row td { color: #777; font-style: italic; }
+.choices { margin: 4px 0 0; padding-left: 18px; }
+.choices .ok { font-weight: 800; }
+.final { margin-top: 26px; }
+@media print {
+  body { background: #fff; }
+  .no-print { display: none !important; }
+  main { margin: 0; padding: 0; max-width: none; }
+  h2, h3 { page-break-after: avoid; break-after: avoid; }
+  th { background: #fff !important; }
+  @page { margin: 14mm; }
+}

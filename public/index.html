@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buzzboard</title>
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/home.css">
+</head>
+<body class="theme-default">
+<main class="page home">
+  <header class="topbar">
+    <a href="/" class="home-brand" id="brand" aria-label="Buzzboard home"></a>
+    <div class="row gap-2">
+      <span class="home-account hidden" id="account">
+        <a class="btn btn-ghost btn-sm" href="/login?mode=change" id="change-pass">Change passcode</a>
+        <button class="btn btn-ghost btn-sm" type="button" id="sign-out">Sign out</button>
+      </span>
+      <a class="btn btn-secondary" href="/join" id="join-btn">Join a game</a>
+    </div>
+  </header>
+
+  <section class="hero">
+    <h1 class="hero-title">Trivia nights, <span class="hero-accent">buzzers included.</span></h1>
+    <p class="hero-sub">Build a board, share a code, and let everyone buzz in from their phone.</p>
+    <div class="row row-wrap gap-2 hero-actions">
+      <button class="btn btn-primary btn-lg hidden" id="new-game" type="button">New game</button>
+      <a class="btn btn-primary btn-lg hidden" href="/login" id="sign-in">Host sign in</a>
+      <a class="btn btn-ghost btn-lg" href="/join">Join a game</a>
+    </div>
+    <p class="hero-lan small" id="lan" aria-live="polite"></p>
+  </section>
+
+  <section aria-labelledby="games-h" id="games-section" class="hidden">
+    <div class="row-between mb-2">
+      <h2 id="games-h" class="section-title">My games</h2>
+      <span class="muted small" id="games-count"></span>
+    </div>
+    <div id="games" class="games-grid" aria-live="polite">
+      <div class="muted"><span class="spinner"></span> Loading your games...</div>
+    </div>
+  </section>
+</main>
+<script type="module" src="/js/home.js"></script>
+</body>
+</html>

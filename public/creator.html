@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board editor · Buzzboard</title>
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/creator.css">
+</head>
+<body class="theme-default creator">
+<header class="cr-top" id="top">
+  <a class="btn btn-ghost btn-sm cr-back" href="/" id="back-btn" aria-label="Back to my games">
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+    <span class="cr-back-label">My games</span>
+  </a>
+  <span id="brand" class="cr-brand"></span>
+  <label class="sr-only" for="title-input">Game title</label>
+  <input id="title-input" class="cr-title-input" type="text" maxlength="120" placeholder="Name your game" autocomplete="off" spellcheck="true" disabled>
+  <span id="save-status" class="cr-save" aria-live="polite"></span>
+  <div class="cr-top-actions">
+    <button type="button" class="btn btn-ghost btn-sm" id="check-btn" disabled>
+      <span>Check board</span><span class="cr-check-badge" id="check-badge"></span>
+    </button>
+    <button type="button" class="btn btn-ghost btn-sm" id="print-btn" disabled>Print answers</button>
+    <button type="button" class="btn btn-secondary btn-sm" id="preview-btn" disabled>Preview</button>
+    <button type="button" class="btn btn-primary btn-lg cr-play" id="play-btn" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12.5-7.5z" fill="currentColor"/></svg>
+      <span>Play</span>
+    </button>
+  </div>
+</header>
+
+<div class="cr-loading" id="loading">
+  <span class="spinner"></span>
+  <span>Loading your board...</span>
+</div>
+
+<div class="cr-shell hidden" id="shell">
+  <nav class="cr-tabs" id="tabs" aria-label="Rounds"></nav>
+  <div class="cr-main">
+    <section class="cr-stage" id="stage" aria-live="off"></section>
+    <aside class="cr-side panel" id="side" aria-label="Board settings"></aside>
+  </div>
+</div>
+
+<script type="module" src="/js/creator.js"></script>
+</body>
+</html>
