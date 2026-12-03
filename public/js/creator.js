@@ -2,7 +2,7 @@
 // Loads the game, edits it locally, autosaves with a debounced PUT and adopts the
 // server's repaired copy (PROTOCOL.md sections 3, 4 and 11).
 import {
-  api, ApiError, uploadFile, serverInfo, uploadLimitText, sanitizeRich, richToText, isCardEmpty, formatPoints,
+  api, ApiError, loginUrl, uploadFile, serverInfo, uploadLimitText, sanitizeRich, richToText, isCardEmpty, formatPoints,
   sfx, youtubeId, mediaElement, applyTheme, wordmarkHtml, toast, openModal, confirmDialog,
   TIME_LIMITS, DEFAULT_TIME_LIMIT, THEMES, MAX_COLUMNS, MAX_ROWS,
 } from '/js/common.js';
@@ -155,16 +155,33 @@ async function uploadChecked(file, group) {
 }
 
 // ------------------------------------------------------------------ saving
-const saver = { seq: 0, savedSeq: 0, inFlight: null, timer: 0, retryTimer: 0, failCount: 0, lastSavedAt: 0, fatal: false, lastError: '' };
+const saver = { seq: 0, savedSeq: 0, inFlight: null, timer: 0, retryTimer: 0, failCount: 0, lastSavedAt: 0, fatal: false, lastError: '', dirtySince: 0, authLost: false };
 const isDirty = () => saver.seq > saver.savedSeq;
+// Autosave pacing from GET /api/info: wait this long after the last edit, but never longer than
+// saveMaxWaitMs after the first unsaved edit (0 = no cap). The Vercel Blob site saves less often
+// (5 s / 20 s) because every save is a storage write; elsewhere it stays 0.7 s.
+// Play / Preview / Print / Back / Ctrl+S and leaving the page always save at once.
+const pacing = { debounceMs: 700, maxWaitMs: 0, blob: false };
+serverInfo().then((i) => {
+  if (!i) return;
+  if (Number(i.saveDebounceMs) > 0) pacing.debounceMs = Number(i.saveDebounceMs);
+  if (Number(i.saveMaxWaitMs) >= 0) pacing.maxWaitMs = Number(i.saveMaxWaitMs) || 0;
+  pacing.blob = i.mode === 'blob';
+});
+function pacedDelay() {
+  let d = pacing.debounceMs;
+  if (pacing.maxWaitMs > 0 && saver.dirtySince) d = Math.min(d, Math.max(0, saver.dirtySince + pacing.maxWaitMs - Date.now()));
+  return d;
+}
 
 /** Call after every local edit. */
 function touch() {
   saver.seq++;
+  if (!saver.dirtySince) saver.dirtySince = Date.now();
   // A whole-round undo (paste) would overwrite this new edit, so that offer ends here.
   const ub = document.querySelector('.cr-undo[data-until-edit]');
   if (ub && ub._close) ub._close();
-  scheduleSave(700);
+  scheduleSave(pacedDelay());
   updateStatus();
   refreshReadiness();
 }
@@ -182,7 +199,9 @@ async function saveNow() {
   if (!isDirty()) return true;
   clearTimeout(saver.retryTimer);
   const seqAtSend = saver.seq;
-  const p = api(GAME_URL, { method: 'PUT', body: game });
+  saver.dirtySince = 0; // edits made from now on start a new wait
+  // No jump to /login on 401: that would throw away the unsaved edits. Keep them and ask to sign in.
+  const p = api(GAME_URL, { method: 'PUT', body: game, authRedirect: false });
   saver.inFlight = p;
   updateStatus();
   let ok = false;
@@ -194,6 +213,7 @@ async function saveNow() {
     if (saver.failCount) toast('All changes saved', { kind: 'success' });
     saver.failCount = 0;
     saver.lastError = '';
+    saver.authLost = false;
     if (res && Array.isArray(res.rounds)) {
       if (saver.seq === seqAtSend) {
         // Nothing changed while saving: adopt the server's repaired copy.
@@ -210,6 +230,11 @@ async function saveNow() {
     if (e.status === 404) {
       saver.fatal = true;
       openGoneDialog();
+    } else if (e.status === 401 && e.data && e.data.auth === true) {
+      // Signed out (cookie expired, or the passcode was changed elsewhere). The edits stay in this page;
+      // saving starts again when the window gets focus back after signing in.
+      saver.failCount = 0;
+      if (!saver.authLost) { saver.authLost = true; openSignedOutDialog(); }
     } else {
       if (saver.failCount === 1) toast("Couldn't save your changes. Trying again...", { kind: 'error', ms: 4500 });
       const wait = Math.min(20000, 2000 * Math.pow(2, saver.failCount - 1));
@@ -219,7 +244,7 @@ async function saveNow() {
     saver.inFlight = null;
     updateStatus();
   }
-  if (ok && isDirty()) scheduleSave(250);
+  if (ok && isDirty()) { if (!saver.dirtySince) saver.dirtySince = Date.now(); scheduleSave(pacing.blob ? pacedDelay() : 250); }
   return ok && !isDirty();
 }
 /** Save right now (and wait). Resolves true when everything is on the server. */
@@ -232,6 +257,7 @@ async function flush() {
 }
 function keepaliveSave() {
   if (!game || !isDirty() || saver.fatal) return true;
+  if (saver.authLost) return false; // it would be refused: let the browser warn about leaving instead
   try {
     const body = JSON.stringify(game);
     if (body.length > 60000) return false; // too big for a keepalive request
@@ -245,8 +271,10 @@ function updateStatus() {
   let text, cls;
   if (!game) { text = ''; cls = ''; }
   else if (saver.fatal) { text = 'Not saved'; cls = 'is-bad'; }
+  else if (saver.authLost) { text = 'Signed out: not saved'; cls = 'is-bad'; }
   else if (saver.failCount) { text = "Couldn't save. Retrying..."; cls = 'is-bad'; }
-  else if (saver.inFlight || isDirty()) { text = 'Saving...'; cls = 'is-warn'; }
+  else if (saver.inFlight) { text = 'Saving...'; cls = 'is-warn'; }
+  else if (isDirty()) { text = pacing.blob ? 'Saving soon...' : 'Saving...'; cls = 'is-warn'; }
   else if (saver.lastSavedAt) {
     const sec = (Date.now() - saver.lastSavedAt) / 1000;
     text = sec < 45 ? 'Saved just now' : sec < 3600 ? 'Saved ' + Math.round(sec / 60) + ' min ago' : 'All changes saved';
@@ -255,6 +283,11 @@ function updateStatus() {
   s.className = 'cr-save status-pill ' + cls;
   s.textContent = text;
   s.title = saver.lastError ? saver.lastError : '';
+}
+function openSignedOutDialog() {
+  const body = el('div', null, el('p', { text: 'You were signed out, so your latest changes are not saved yet. Sign in again in a new tab, then come back here: saving carries on. Keep this tab open.' }));
+  openModal({ title: 'Sign in to keep saving', body, actions: [{ label: 'Later', value: false, kind: 'ghost' }, { label: 'Sign in (new tab)', value: true, kind: 'primary' }] })
+    .then((v) => { if (v) window.open(loginUrl('/'), '_blank', 'noopener'); });
 }
 function openGoneDialog() {
   const body = el('div', null, el('p', { text: "This game isn't on the server anymore. It may have been deleted in another window." }));
@@ -1976,8 +2009,13 @@ async function init() {
 }
 
 // flush on blur / hide / unload so edits are never lost
-document.addEventListener('focusout', () => { if (isDirty() && !saver.inFlight) scheduleSave(150); });
-window.addEventListener('blur', () => { if (isDirty()) saveNow(); });
+// (Not in blob mode: there every save is a storage write, so leaving a field just waits for the timer.)
+document.addEventListener('focusout', () => { if (isDirty() && !saver.inFlight && !pacing.blob) scheduleSave(150); });
+// (Blob mode: no save on window blur either - every alt-tab would be a storage write. Hiding the tab,
+// leaving the page and the timer still save.)
+window.addEventListener('blur', () => { if (isDirty() && !pacing.blob) saveNow(); });
+// Back from signing in (another tab): try the pending save again.
+window.addEventListener('focus', () => { if (saver.authLost && isDirty()) saveNow(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && isDirty()) saveNow(); });
 window.addEventListener('pagehide', () => { keepaliveSave(); });
 window.addEventListener('beforeunload', (e) => {

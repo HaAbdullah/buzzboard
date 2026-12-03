@@ -2,7 +2,7 @@
 // The page is a pure render of the latest host view from the SSE stream plus a
 // little local animation state. Every change goes through a host action.
 import {
-  api, subscribe, hostEventsUrl, hostAction,
+  api, subscribe, hostEventsUrl, hostAction, liveEpoch, liveEsig, noteLiveEpoch,
   timerRemainingMs, timerFraction, formatClock,
   saveHostSession, loadHostSession, clearHostSession,
   escapeHtml, sanitizeRich, richToText, formatPoints,
@@ -61,6 +61,151 @@ function freshUi() {
     inflight: new Set(),
     lastRoundIndex: null,
   };
+}
+
+// ------------------------------------------------------------------ blob mode backup
+// On the Vercel Blob deployment the live game sits in the memory of one server instance, and THIS screen
+// is its durable backup: every host state carries a signed snapshot, the board arrives once per connection
+// ("game" event) and team photos as "avatar" events. All of it is kept here and in localStorage, and sent
+// back (POST /restore) whenever a server instance asks for it ("need-snapshot"). The 3 s ping tells
+// stale server instances that another one took over. Local and Redis mode never send snapshots, so none
+// of this runs there.
+const BACKUP_KEY = (code) => 'buzzboard.snap.' + code;
+const BACKUP_GAME_KEY = (code) => 'buzzboard.snapgame.' + code;
+const BACKUP_AV_KEY = (code) => 'buzzboard.snapav.' + code;
+let backup = emptyBackup(null);
+function emptyBackup(code) { return { code, snap: null, aid: null, game: null, ghash: null, avatars: {} }; }
+function lsJson(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }
+function lsPut(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }
+function lsDel(k) { try { localStorage.removeItem(k); } catch {} }
+const newerER = (a, b) => !b || a.epoch > b.epoch || (a.epoch === b.epoch && a.rev >= b.rev);
+const BACKUP_MAX_AGE_MS = 6 * 60 * 60 * 1000; // the server forgets an idle game after 6 h (and refuses older backups)
+const backupFresh = (snap) => !!(snap && Date.now() - (Number(snap.at) || 0) < BACKUP_MAX_AGE_MS);
+
+// Drop backups nobody can use any more: games this browser no longer hosts, or older than the server keeps.
+function sweepBackups() {
+  let keys = [];
+  try { for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i)); } catch { return; }
+  const live = new Set();
+  for (const k of keys) {
+    if (!k || !k.startsWith('buzzboard.host.')) continue;
+    const h = lsJson(k);
+    if (h && h.code) live.add(String(h.code));
+  }
+  for (const k of keys) {
+    const m = k && /^buzzboard\.snap(?:game|av)?\.(.+)$/.exec(k);
+    if (!m) continue;
+    const code = m[1];
+    const top = lsJson(BACKUP_KEY(code));
+    if (!live.has(code) || !top || !backupFresh(top.snap)) lsDel(k);
+  }
+}
+
+function loadBackup(code) {
+  const b = emptyBackup(code);
+  const top = lsJson(BACKUP_KEY(code));
+  if (top && top.snap && top.snap.code === code && backupFresh(top.snap)) { b.snap = top.snap; b.aid = top.aid || null; }
+  const g = lsJson(BACKUP_GAME_KEY(code));
+  if (g && g.hash && g.game) { b.game = g.game; b.ghash = g.hash; }
+  const av = lsJson(BACKUP_AV_KEY(code));
+  if (av && typeof av === 'object') b.avatars = av;
+  return b;
+}
+function clearBackup(code) {
+  if (!code) return;
+  lsDel(BACKUP_KEY(code)); lsDel(BACKUP_GAME_KEY(code)); lsDel(BACKUP_AV_KEY(code));
+  if (backup.code === code) backup = emptyBackup(null);
+}
+function noteSnapshot(code, snap, aid) {
+  if (!snap || typeof snap !== 'object' || snap.code !== code) return;
+  if (backup.code !== code) backup = loadBackup(code);
+  if (!newerER(snap, backup.snap)) return;
+  backup.snap = snap;
+  if (aid) backup.aid = aid;
+  if (!lsPut(BACKUP_KEY(code), { snap, aid: backup.aid })) {
+    // Storage full: team photos are the first thing to go (teams then show their drawn faces).
+    lsDel(BACKUP_AV_KEY(code));
+    // Still no room: remove the older copy. Resuming from it later would roll the game back.
+    if (!lsPut(BACKUP_KEY(code), { snap, aid: backup.aid })) lsDel(BACKUP_KEY(code));
+  }
+}
+function noteGame(code, d) {
+  if (!d || !d.hash || !d.game) return;
+  if (backup.code !== code) backup = loadBackup(code);
+  backup.game = d.game; backup.ghash = d.hash;
+  if (!lsPut(BACKUP_GAME_KEY(code), { hash: d.hash, game: d.game })) {
+    lsDel(BACKUP_AV_KEY(code));
+    lsPut(BACKUP_GAME_KEY(code), { hash: d.hash, game: d.game });
+  }
+}
+function noteAvatar(code, a) {
+  if (!a || !a.teamId || !a.dataUrl) return;
+  if (backup.code !== code) backup = loadBackup(code);
+  backup.avatars[a.teamId] = a;
+  if (!lsPut(BACKUP_AV_KEY(code), backup.avatars)) lsDel(BACKUP_AV_KEY(code)); // kept in memory only
+}
+// Stream URL parameters: what this screen knows, so the server can tell whether its copy is current.
+function streamParams(code) {
+  const e = liveEpoch(code);
+  const b = backup.code === code ? backup : null;
+  return { epoch: e, esig: liveEsig(code), rev: b && b.snap ? b.snap.rev : null, sepoch: b && b.snap ? b.snap.epoch : null, ghash: b ? b.ghash : null };
+}
+// "need-snapshot" answers that could not be served from this screen's backup, since the last state. Routing
+// is random, so one instance without the game says nothing about the others: only after this many over
+// this long is the game called ended.
+const NO_SNAP_GIVE_UP = { tries: 10, ms: 15000 };
+let noSnap = { n: 0, since: 0 };
+function noSnapshotYet() {
+  if (!noSnap.n) noSnap.since = Date.now();
+  noSnap.n++;
+  return noSnap.n >= NO_SNAP_GIVE_UP.tries && Date.now() - noSnap.since >= NO_SNAP_GIVE_UP.ms ? false : 'again';
+}
+// The server instance this stream reached does not have the game (or has an older copy): send ours.
+// Resolves true (restored), 'again' (try the stream again, with back-off) or false (the game is gone).
+async function restoreGame(sess) {
+  const code = sess.code;
+  if (backup.code !== code) backup = loadBackup(code);
+  const b = backup;
+  if (!b.snap) return noSnapshotYet();
+  const body = { key: sess.hostKey, epoch: Math.max(liveEpoch(code) || 0, b.snap.epoch), snapshot: b.snap, game: b.game || undefined, avatars: Object.values(b.avatars || {}) };
+  const url = '/api/sessions/' + encodeURIComponent(code) + '/restore';
+  let r;
+  try {
+    r = await api(url, { method: 'POST', body });
+  } catch (e) {
+    if (e.status === 413 && body.avatars.length) { body.avatars = []; r = await api(url, { method: 'POST', body }); }
+    else if (e.status === 410) { clearBackup(code); return false; } // older than the server keeps games
+    // 400 "board missing" can come from an instance that lacks the board while another still has the game.
+    else if (e.status === 400 || e.status === 403) return noSnapshotYet();
+    else throw e; // network trouble or still reconnecting: subscribe() tries again in a second
+  }
+  if (r && typeof r.epoch === 'number') noteLiveEpoch(code, r.epoch, r.esig);
+  return true;
+}
+let pingTimer = null;
+function startPing() {
+  if (pingTimer) return;
+  pingTimer = setInterval(() => {
+    if (!session || backup.code !== session.code || !backup.snap) return;
+    const code = session.code;
+    fetch('/api/sessions/' + encodeURIComponent(code) + '/ping', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: session.hostKey, epoch: liveEpoch(code) ?? backup.snap.epoch, esig: liveEsig(code) ?? undefined, rev: backup.snap.rev, aid: backup.aid }),
+    }).catch(() => {});
+  }, 3000);
+}
+// POST /api/sessions answer: blob mode includes the first snapshot and the board.
+function startBackup(r) {
+  if (!r || !r.snapshot) return;
+  clearBackup(r.code);
+  backup = emptyBackup(r.code);
+  if (r.game) noteGame(r.code, { hash: r.snapshot.gameHash, game: r.game });
+  noteSnapshot(r.code, r.snapshot, null);
+  noteLiveEpoch(r.code, r.snapshot.epoch, r.snapshot.esig);
+}
+function forgetSession(code) {
+  clearHostSession(gameId);
+  clearBackup(code);
 }
 
 // ------------------------------------------------------------------ helpers
@@ -173,11 +318,23 @@ async function boot() {
   document.title = (game.title || 'Game') + ' - Buzzboard host';
   api('/api/info').then((i) => { info = i; if (S) renderLobby(S, S); }).catch(() => {});
 
+  sweepBackups();
   const saved = loadHostSession(gameId);
   if (saved && saved.code && saved.hostKey) {
-    let st = null;
-    try { st = await api('/api/sessions/' + encodeURIComponent(saved.code)); } catch { st = null; }
+    // Blob mode: this screen holds the backup, so the game can be resumed even when no server instance
+    // has it in memory right now (it is restored on connect). No need to ask the server first.
+    const b = loadBackup(saved.code);
+    if (b.snap && b.snap.state) {
+      const stt = b.snap.state;
+      return showResume(saved, { exists: true, code: saved.code, phase: stt.phase, mode: stt.mode, teamCount: (stt.teams || []).length });
+    }
+    let st = null, blip = false;
+    try { st = await api('/api/sessions/' + encodeURIComponent(saved.code)); } catch (e) { st = null; blip = !!(e && e.status === 503 && e.data && e.data.retry); }
     if (st && st.exists) return showResume(saved, st);
+    // Blob mode without a local backup: nobody holds the host stream, so the status check can only say
+    // "retry". Connect anyway: an instance that still has the game attaches us; otherwise the stream asks
+    // for a snapshot we do not have and the "ended on the server" screen follows.
+    if (blip) return connect({ code: saved.code, hostKey: saved.hostKey, mode: saved.mode || 'phones' });
     clearHostSession(gameId);
   }
   showModeChooser();
@@ -256,7 +413,10 @@ async function createSession(mode) {
   try {
     const r = await api('/api/sessions', { method: 'POST', body: { gameId, mode } });
     const sess = { code: r.code, hostKey: r.hostKey, mode };
+    const old = loadHostSession(gameId);
+    if (old && old.code && old.code !== r.code) clearBackup(old.code);
     saveHostSession(gameId, sess);
+    startBackup(r);
     connect(sess);
   } catch (e) {
     toast(e.message || "Couldn't start the game", { kind: 'error' });
@@ -281,7 +441,29 @@ function connect(sess) {
   $('lobby').innerHTML = '';
   $('results').innerHTML = '';
   setupScreen('Connecting to your game...', '<span class="spinner" aria-hidden="true"></span>');
-  sub = subscribe(hostEventsUrl(sess.code, sess.hostKey), handleState, onStatus);
+  if (backup.code !== sess.code) backup = loadBackup(sess.code);
+  if (backup.snap) noteLiveEpoch(sess.code, backup.snap.epoch, backup.snap.esig);
+  noSnap = { n: 0, since: 0 };
+  sub = subscribe(hostEventsUrl(sess.code, sess.hostKey), handleState, onStatus, {
+    giveUpMs: 0, // the host screen never gives up on its own game
+    params: () => streamParams(sess.code),
+    onNeedSnapshot: () => restoreGame(sess),
+    events: {
+      game: (d) => noteGame(sess.code, d),
+      avatar: (a) => noteAvatar(sess.code, a),
+    },
+  });
+  startPing();
+}
+
+function showEndedOnServer() {
+  setupScreen('This game has ended on the server', `
+    <p class="hb-setup-msg">The live game is gone from the server and this screen has no copy of it to bring it back. Start a new one.</p>
+    <div class="row-wrap center mt-3">
+      <button type="button" class="btn btn-primary btn-lg" data-setup="new">Start a new game</button>
+      <a class="btn btn-ghost btn-lg" href="/creator/${encodeURIComponent(gameId)}">Back to editor</a>
+    </div>`);
+  setupHandlers({ new: () => showModeChooser() });
 }
 
 function onStatus(status, infoObj) {
@@ -294,7 +476,14 @@ function onStatus(status, infoObj) {
   }
   if (status === 'fatal') {
     pill.classList.add('hidden');
-    clearHostSession(gameId);
+    const endedCode = session && session.code;
+    if (infoObj && infoObj.reason === 'no-snapshot') {
+      // Blob mode: for ~15 s no server instance had the game and this screen has no usable backup of it.
+      // The saved host key stays (a later refresh tries again); starting a new game replaces it.
+      session = null; S = null; teardownCard(); teardownFinal();
+      return showEndedOnServer();
+    }
+    forgetSession(endedCode);
     const st = infoObj && infoObj.status;
     const msg = st === 403
       ? "This screen doesn't have the host key for that game anymore."
@@ -315,6 +504,8 @@ function onStatus(status, infoObj) {
 // ------------------------------------------------------------------ state handling
 function handleState(v) {
   if (!v || v.role !== 'host' || !session || v.code !== session.code) return;
+  if (v.snapshot) noteSnapshot(session.code, v.snapshot, v.attachId); // blob mode backup, before any early return
+  noSnap.n = 0;
   const prev = S;
   if (prev && v.version <= prev.version) { if (v.version === prev.version) S = Object.assign({}, prev, { serverNow: v.serverNow }); return; }
   S = v;
@@ -1630,7 +1821,9 @@ async function playAgain(btn) {
   try {
     const r = await api('/api/sessions', { method: 'POST', body: { gameId, mode } });
     const sess = { code: r.code, hostKey: r.hostKey, mode };
+    if (session && session.code !== r.code) clearBackup(session.code);
     saveHostSession(gameId, sess);
+    startBackup(r);
     connect(sess);
   } catch (e) {
     toast(e.message || "Couldn't start a new game", { kind: 'error' });
@@ -1704,7 +1897,7 @@ async function menuAction(id) {
     if (await confirmDialog('The game ends now and everyone sees the final scores.', { title: 'End the game?', okLabel: 'End game', danger: true })) act('endGame');
   } else if (id === 'newGame') {
     if (await confirmDialog('This starts a fresh game with a new code. Teams will need to join again.', { title: 'Start over?', okLabel: 'Start over', danger: true })) {
-      clearHostSession(gameId);
+      forgetSession(session && session.code);
       if (sub) sub.close();
       sub = null; S = null; session = null;
       teardownCard(); teardownFinal();

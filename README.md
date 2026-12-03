@@ -2,7 +2,7 @@
 
 Build trivia boards, then play them live. Teams buzz in from their phones, or the host keeps score by hand.
 Everything runs on your own computer. Nothing to install from npm, nothing sent to the internet.
-The same code can also run as a public website on Vercel (see "Hosting on Vercel" below).
+The same code can also run as a public website on Vercel with a private Vercel Blob store (see "Hosting on Vercel" below).
 
 ## Run it
 
@@ -36,65 +36,112 @@ reached at when it starts. On Windows, allow Node.js through the firewall when a
 
 ## Hosting on Vercel
 
-The same code runs on Vercel (Hobby plan is enough: Fluid compute, Node 22 functions) with all data in
-[Upstash Redis](https://upstash.com) over its REST API. Still zero npm dependencies.
+The same code runs on Vercel (Hobby plan is enough: Fluid compute, Node 22 functions). The default setup uses
+only Vercel's own pieces: a **private Vercel Blob store** for saved data, and the memory of the running
+function for live games. No database, no third-party service.
 
-1. Create an Upstash Redis database (the Vercel Marketplace "Upstash for Redis" integration works and adds the
-   variables for you).
-2. Import this folder as a Vercel project. Framework preset: **Other**, no build command. `vercel.json` does the rest:
+1. Import this folder as a Vercel project. Framework preset: **Other**, no build command. `vercel.json` does the rest:
    pages are served straight from `public/`, every `/api/*` and `/uploads/*` request goes to the single function
    `api/index.js` (max duration 300 s), and `data/games/` is bundled into that function.
-3. Set the environment variables below, deploy, open the site and choose a **host passcode** (first visit only).
+2. In the project, open **Storage**, create a **Blob** store with access **Private**, and connect it to the project.
+   Vercel then adds `BLOB_READ_WRITE_TOKEN` to the environment by itself. Redeploy if the project was deployed before.
+3. Open the site and choose a **host passcode** (first visit only).
+
+The only npm dependency is `@vercel/blob`, and it is loaded only in this mode: `node server.js` on your own
+computer still needs nothing from npm.
 
 | Variable | Needed | What it does |
 | --- | --- | --- |
-| `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` | yes (or the next row) | Redis REST endpoint and token |
-| `KV_REST_API_URL` + `KV_REST_API_TOKEN` | alternative | same, under the names the Vercel integration uses |
-| `BUZZBOARD_PREFIX` | no (default `bb`) | prefix for every Redis key, so several sites can share one database |
-| `BUZZBOARD_POLL_MS` | no (default `400`) | how often an instance with open live streams checks Redis for changes (200-5000) |
-| `TRUST_PROXY` | no | `1` = believe `X-Forwarded-For` for the sign-in rate limit. Automatic on Vercel; set it only when running hosted mode with `node server.js` behind a proxy that overwrites that header |
-| `NODEJS_HELPERS` | no | `vercel.json` already sets `0` in `build.env` (the Node builder reads it when it wraps the function). The app also works with the helpers on, so adding it as a project variable is optional |
-
-Hosted mode switches on by itself whenever a Redis URL + token pair is present, also for `node server.js`.
-Run that way without a proxy in front, the sign-in rate limit counts by the connecting address (it ignores
-`X-Forwarded-For` unless `TRUST_PROXY=1`).
+| `BLOB_READ_WRITE_TOKEN` | yes (Vercel sets it) | private Blob store for games, uploads and the passcode. Also the secret behind the host cookie and the signed game snapshots |
+| `TRUST_PROXY` | no | `1` = believe `X-Forwarded-For` for the sign-in rate limit. Automatic on Vercel |
+| `NODEJS_HELPERS` | no | `vercel.json` already sets `0` in `build.env`; the app also works with the helpers on |
 
 **Host passcode.** On the hosted site, making/editing/deleting games, uploading files and starting a game need the
 host passcode. The **first person to open the site sets it** (`/login`), so open your new deployment yourself right
 away. Signing in sets an HttpOnly cookie for 30 days. Change it from the home page ("Change passcode"); that signs
-out every other browser. Players never need it: joining, buzzing and the phone pages work with just the game code.
-Ten sign-in attempts per 10 minutes per IP address. Forgot the passcode? Delete the `bb:auth` key in the Upstash
-console (use your prefix) and set a new one. On your own computer there is no passcode.
+out every other browser (an instance that checked the passcode in the last minute may still accept an old cookie
+for up to 60 seconds). Players never need it: joining, buzzing and the phone pages work with just the game code.
+Ten sign-in attempts per 10 minutes per IP address, counted per server instance. Forgot the passcode? In the Blob
+store browser, download `bb/data.json`, set `"auth": null`, upload it again under the same name, then set a new one.
+On your own computer there is no passcode.
 
-**What is stored where (hosted)**
+**What is stored where (Blob mode)**
 
 | Data | Where | Lifetime |
 | --- | --- | --- |
-| Games | Redis `bb:game:<id>` + set `bb:games` | until deleted. The games in `data/games/` are imported once, on first use (`bb:seeded` is set only after the import succeeded; a failed import is retried on the next request) |
-| Uploaded images/audio/video | Redis `bb:upload:<name>` (base64) | forever (games point at them) |
-| Live games | Redis `bb:sess:<code>` + version `bb:sessv:<code>` | 6 hours after the last change |
-| Team photos | Redis `bb:avatar:<code>:<team>` | 6 hours |
-| "Phone is connected" | Redis `bb:seen:<code>:<team>` | 40 seconds, refreshed while connected |
-| Host passcode (scrypt hash + cookie secret) | Redis `bb:auth` | until changed |
+| Games | `bb/data.json` in the Blob store (`games`) | until deleted. The games in `data/games/` are imported on first use (they are written together with the first change) |
+| Host passcode (scrypt hash and salt) | `bb/data.json` (`auth`) | until changed |
+| Uploaded images/audio/video | `bb/uploads/<random name>` in the Blob store | forever (games point at them). Served through the function and then cached by Vercel's edge for a year |
+| Live games | memory of one function instance, **backed up by the host screen** | while the host screen keeps it; an instance forgets a game 6 hours after its last use |
+| Team photos | the same instance's memory, plus the host screen's backup | with the live game |
+
+**Live games: the host screen is the backup.** A live game is not written to storage at all. It lives in the memory
+of the server instance that the host screen is connected to, and that instance is the only one allowed to change it.
+After every change, the host screen receives a signed copy of the whole game (scores, used tiles, who picks, the
+phones' team passes, timers) and keeps it in memory and in the browser's storage. Vercel normally runs one warm
+instance for everyone, but it may start a second one, send requests to either, or recycle one at any time. When the
+host screen reaches an instance that does not have the game (or has an older copy), that instance asks for the copy,
+the host screen sends it back and play continues, usually within a second. Phones and buttons that hit the "wrong"
+instance in the meantime are quietly retried, so a buzz still lands. Nothing a phone or the host sees changes; at
+most "Reconnecting…" shows for a moment.
+
+What that means in practice:
+- **Keep the host screen open while you play.** If the host closes the laptop or the tab, phones show
+  "Reconnecting…" (no actions are accepted without a host screen). Open the host page again (same browser) and press
+  **Resume game in progress**: the game comes back from that browser's copy, even if the server forgot it meanwhile.
+  A running question timer continues from where it was (the time spent away still counts). While no host screen is
+  there, phones check less and less often (up to every 15 seconds), so they may take a few seconds to catch up when
+  the host comes back; a phone left open for 30 minutes without a host (3 minutes after the results) stops and says
+  the game has ended. The browser's copy is kept for 6 hours, like the server's.
+- **Use one host screen per game.** Two host tabs on different instances take the game from each other.
+- Clearing the browser's site data or switching to another computer while the game is not on any server ends the
+  game: after about 15 seconds of looking for it the host page says "This game has ended on the server" and offers
+  to start a new one. (If an instance still has the game, the host screen finds it and carries on.)
+- If an instance holding the game dies at the very moment a phone buzzes, that one buzz can be lost (the host's copy
+  is from just before it). Scores and everything the host screen already showed are never lost.
 
 **Limits**
 
-- Uploads are capped at **4 MB** on the hosted site (Vercel refuses request bodies over 4.5 MB). The editor says
-  so before uploading. For longer clips use a YouTube link. Locally the cap stays 25 MB.
-- Upstash's free tier allows 500,000 commands a month and 256 MB of data. An idle site uses no commands.
-  While a game is live, **each** server instance holding open streams for it polls one key every 400 ms
-  (2.5 commands/s, about 9,000 an hour), slowing to once a second after 30 s without any change while no
-  question is open (lobby, board). On top of that: presence keys (about 0.7 commands/s for 10 phones), 2-3
-  commands per stream every 4 minutes (planned reconnect) and about 7 commands per action (buzz, judge, join);
-  actions waiting for the session lock retry with backoff (20 to 100 ms).
-  Measured with 10 phones and the host, nothing happening: about 3 commands/s with all streams on one
-  instance, about 5.7/s when Vercel spreads them over two instances (each extra instance adds its own poll).
-  Rough guide: a 2-hour game is 20,000-45,000 commands, so the free tier fits about 10-20 games a month.
-  Set `BUZZBOARD_POLL_MS=800` to halve the polling, or move to pay-as-you-go for regular use.
-  Uploaded media counts against the 256 MB of storage (base64 adds a third).
-- Live updates use Server-Sent Events. Each stream ends itself after 4 minutes (before Vercel's 5 minute limit)
-  and the browser reconnects at once, without any visible "reconnecting". Changes made through another server
-  instance reach the screens within about half a second.
+- Uploads are capped at **4 MB** on the hosted site (Vercel refuses request bodies over 4.5 MB). For longer clips use a
+  YouTube link. Locally the cap stays 25 MB. Blob Hobby storage is 1 GB.
+- **Blob writes are the budget.** Hobby includes 2,000 "advanced" operations (writes) and 10,000 "simple" operations
+  (reads) a month. Live games use **none**. Every editor save is one write plus one read, every upload one write;
+  loading the game list or a game is one read; the first time an upload is shown it is one read (then Vercel's edge
+  cache serves it). The editor therefore saves 5 seconds after you stop typing (at the latest 20 seconds after the
+  first unsaved change), and always at once when you press Play, Preview, Print or Back, or leave the page. That is
+  roughly **2,000 saves a month** - a few long editing sessions a week. The editor shows "Saving soon..."
+  while a save is waiting.
+- `bb/data.json` holds every game, so each read downloads all of them; fine for dozens of games.
+- Upload addresses carry a short signature, so requests for made-up file names are turned away without a Blob read
+  (anyone could otherwise use up the monthly read budget).
+- Switching to another window does not save in Blob mode (hiding the tab, leaving the page and the timer do). If you
+  get signed out while editing, the editor keeps your changes and asks you to sign in again in a new tab; saving
+  carries on when you come back.
+- Live updates use Server-Sent Events. Each stream ends itself after 4 minutes (before Vercel's 5 minute limit) and the
+  browser reconnects at once, without any visible "reconnecting". The host page also sends a tiny "ping" every 3
+  seconds so a stale instance hears about a newer one quickly.
+- Game codes are only unique within one instance; with two instances a clash is possible but very unlikely.
+  The two games then keep out of each other's way (phones carry a game id, and a restore never replaces another game
+  that had a host screen in the last 10 minutes).
+- Only someone with the host key can make a server instance give up a game: the "newer instance took over" signals
+  phones pass on are signed by the server, so knowing the code is not enough to disrupt a game.
+
+### Alternative: Redis mode
+
+The older hosted mode keeps everything (also live games) in [Upstash Redis](https://upstash.com) over its REST API.
+It switches on by itself whenever a Redis URL + token pair is present, and wins over Blob mode when both are set.
+
+| Variable | What it does |
+| --- | --- |
+| `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` | Redis REST endpoint and token |
+| `KV_REST_API_URL` + `KV_REST_API_TOKEN` | same, under the names the Vercel integration uses |
+| `BUZZBOARD_PREFIX` | prefix for every Redis key (default `bb`), so several sites can share one database |
+| `BUZZBOARD_POLL_MS` | how often an instance with open live streams checks Redis for changes (200-5000, default 400) |
+
+In Redis mode live games are in Redis (`bb:sess:<code>`, 6 hours after the last change) and every instance polls it,
+so the host screen is not needed as a backup and a game survives deploys. Forgot the passcode there? Delete the
+`bb:auth` key in the Upstash console. Upstash's free tier allows 500,000 commands a month; a 2-hour game is roughly
+20,000-45,000 commands (each instance holding open streams polls one key every 400 ms, about 7 commands per action).
 
 ## Tests
 
@@ -102,9 +149,19 @@ console (use your prefix) and set a new one. On your own computer there is no pa
 node --test
 ```
 
-Tests use a temporary data folder and never touch `data/games`. `tests/hosted.test.js` runs the hosted mode
-against an in-process mock of the Upstash REST API (`tests/helpers/mock-upstash.js`), with two app instances
-sharing it to simulate two serverless instances. To try hosted mode by hand:
+Tests use a temporary data folder and never touch `data/games`. `tests/blob.test.js` runs Blob mode with several
+app instances that share only an in-memory fake Blob store, a test "router" that sends every request to a random
+instance, and test clients that follow the browser's retry / restore rules (instances are even killed mid-game).
+`tests/hosted.test.js` runs Redis mode against an in-process mock of the Upstash REST API
+(`tests/helpers/mock-upstash.js`).
+
+To try Blob mode by hand without a Blob store (testing only: in-memory, lost on exit, ignored on Vercel):
+
+```
+BUZZBOARD_FAKE_BLOB=1 PORT=3932 node server.js
+```
+
+Redis mode by hand:
 
 ```
 node tests/helpers/mock-upstash.js 3933 dev-token
@@ -115,13 +172,16 @@ UPSTASH_REDIS_REST_URL=http://127.0.0.1:3933 UPSTASH_REDIS_REST_TOKEN=dev-token 
 
 ```
 server.js               HTTP server + request handler (createApp): static files, JSON API, live updates (SSE)
-api/index.js            Vercel function: the same handler, hosted mode
+api/index.js            Vercel function: the same handler, Blob mode (or Redis mode)
 vercel.json             Vercel routes, function settings and headers
 lib/store.js            game files in data/games/*.json (validation, repair, atomic saves) + shared pure helpers
 lib/session.js          live game rules (pure state machine, no I/O)
 lib/rich.js             safe rich-text subset (b, i, sup, sub, br)
 lib/live-local.js       live games in memory (local mode)
-lib/live-hosted.js      live games in Redis with one polling loop per game per instance (hosted mode)
+lib/live-blob.js        live games in instance memory with host-held signed snapshots (Blob mode)
+lib/blob-store.js       Blob storage: games + passcode in bb/data.json, uploads (Blob mode)
+lib/blob-adapter.js     @vercel/blob wrapper (private store, ETag writes) + in-memory fake for tests
+lib/live-hosted.js      live games in Redis with one polling loop per game per instance (Redis mode)
 lib/hosted-store.js     Redis storage: games, uploads, sessions, locks, photos, passcode
 lib/redis.js            tiny Upstash REST client (fetch)
 lib/auth.js             host passcode (scrypt) and signed cookie
@@ -144,4 +204,5 @@ PROTOCOL.md             API + live-game contract for page developers
 ```
 
 Locally, live games are kept in memory only. Restarting the server ends any game in progress (saved boards are safe).
-On the hosted site live games are in Redis and survive deploys.
+On the Blob-mode site live games live in function memory with the host screen as their backup (see above); in Redis
+mode they are in Redis and survive deploys.

@@ -26,10 +26,14 @@ const teamById = (id) => (S && S.teams || []).find((t) => t.id === id) || null;
 const teamName = (id) => { const t = teamById(id); return t ? escapeHtml(t.name) : 'Another team'; };
 
 // ---------------------------------------------------------------- actions
+// Hosted (blob mode): playerAction() already retries "reconnecting" answers for ~6 s; if the game is still
+// moving between server instances after that, say so and stay on this screen (never a dead end).
+const blip = (e) => e && e.status === 503 && e.data && e.data.retry === true;
 async function act(action, quiet) {
   try { return await playerAction(code, creds, action); }
   catch (e) {
     if (e.status === 403) return gone('unknown-player');
+    if (blip(e)) { if (!quiet) toast('Reconnecting to the game. Try again in a moment.', { kind: 'info' }); return null; }
     if (!quiet) toast(e.message || 'Something went wrong', { kind: 'error' });
     return null;
   }
@@ -339,6 +343,7 @@ main.addEventListener('pointerdown', async (ev) => {
   try { await playerAction(code, creds, { type: 'buzz' }); }
   catch (e) {
     if (e.status === 403) gone('unknown-player');
+    else if (blip(e)) toast('Reconnecting to the game. Buzz again in a moment.', { kind: 'info', ms: 2200 });
     else if (e.message) toast(e.message, { kind: 'error', ms: 2200 });
   }
   b.classList.remove('is-pressed');
@@ -370,7 +375,7 @@ wake();
 if (creds && creds.playerId) {
   const banner = $('banner');
   main.innerHTML = '<div class="screen"><div class="spinner" style="margin:auto"></div></div>';
-  sub = subscribe(playerEventsUrl(code, creds.playerId, creds.token), render, (status, info) => {
+  sub = subscribe(playerEventsUrl(code, creds.playerId, creds.token, creds.gid), render, (status, info) => {
     banner.classList.toggle('is-on', status === 'reconnecting');
     if (status === 'fatal') {
       const st = info && info.status;

@@ -22,33 +22,47 @@ export function loginUrl(next = location.pathname + location.search) {
   return '/login?next=' + encodeURIComponent(next);
 }
 
+const RETRY_ATTEMPTS = 25;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jitter = (lo, hi) => lo + Math.random() * (hi - lo);
+
 /**
  * JSON request. Throws ApiError(status, message) on non-2xx.
  * On the hosted site, a host-only call without the passcode cookie answers 401 {auth:true}:
  * the page then goes to /login and comes back here (pass { authRedirect: false } to handle it yourself).
  * Phone endpoints never answer that, so phones are never sent to /login.
+ * Live-game calls (/api/sessions/...) answered with 503 { retry: true } (blob mode: this server instance
+ * does not hold the game right now) are sent again after 120-350 ms, up to 25 times (~6 s), before the
+ * error is thrown. The first try goes out at once, so nothing is slower when the first answer is good.
  */
-export async function api(path, { method = 'GET', body, authRedirect = true } = {}) {
+export async function api(path, { method = 'GET', body, authRedirect = true, retry = true } = {}) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  let res;
-  try {
-    res = await fetch(path, opts);
-  } catch (e) {
-    throw new ApiError(0, "Can't reach the game server. Check your connection.");
+  const canRetry = retry && /^\/api\/sessions\//.test(path);
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (e) {
+      throw new ApiError(0, "Can't reach the game server. Check your connection.");
+    }
+    const text = await res.text();
+    let data = null;
+    if (text) { try { data = JSON.parse(text); } catch { data = { error: text }; } }
+    if (res.status === 401 && data && data.auth === true && authRedirect) {
+      location.href = loginUrl();
+      return new Promise(() => {}); // the page is going away
+    }
+    if (res.status === 503 && data && data.retry === true && canRetry && attempt < RETRY_ATTEMPTS) {
+      await sleep(jitter(120, 350));
+      continue;
+    }
+    if (!res.ok) throw new ApiError(res.status, (data && data.error) || 'Request failed (' + res.status + ')', data);
+    return data;
   }
-  const text = await res.text();
-  let data = null;
-  if (text) { try { data = JSON.parse(text); } catch { data = { error: text }; } }
-  if (res.status === 401 && data && data.auth === true && authRedirect) {
-    location.href = loginUrl();
-    return new Promise(() => {}); // the page is going away
-  }
-  if (!res.ok) throw new ApiError(res.status, (data && data.error) || 'Request failed (' + res.status + ')', data);
-  return data;
 }
 
 // ---------------------------------------------------------------- server info
@@ -134,61 +148,180 @@ export function formatClock(ms) {
 }
 
 // ---------------------------------------------------------------- live updates
+// Blob mode: views carry `epoch` (host attachments), its server tag `esig`, and `rev` (changes). The
+// highest epoch seen per game goes along (with its tag) with every action and stream request, so a server
+// instance that lost the game steps aside. Other modes never send these fields, so nothing is added there.
+const liveSeen = new Map(); // code -> { epoch, esig, rev }
+function raiseEpoch(code, epoch, esig, rev) {
+  const cur = liveSeen.get(code) || { epoch: 0, esig: null, rev: 0 };
+  const next = { epoch: cur.epoch, esig: cur.esig, rev: typeof rev === 'number' ? Math.max(cur.rev, rev) : cur.rev };
+  if (epoch > cur.epoch || (epoch === cur.epoch && !cur.esig)) { next.epoch = epoch; next.esig = typeof esig === 'string' ? esig : null; }
+  liveSeen.set(code, next);
+}
+/** Remember epoch/rev from a view (subscribe() and the action helpers call this). */
+export function noteLiveState(v) {
+  if (!v || typeof v.code !== 'string' || typeof v.epoch !== 'number') return;
+  raiseEpoch(v.code, v.epoch, v.esig, v.rev);
+}
+/** Highest epoch seen for a game code, or null (local / Redis mode). */
+export function liveEpoch(code) { const x = liveSeen.get(String(code)); return x ? x.epoch : null; }
+/** The server's tag for liveEpoch(code) (proves the epoch is real), or null. */
+export function liveEsig(code) { const x = liveSeen.get(String(code)); return x ? x.esig : null; }
+/** Raise the known epoch (host page: after a restore). */
+export function noteLiveEpoch(code, epoch, esig) {
+  if (typeof epoch !== 'number') return;
+  raiseEpoch(String(code), epoch, esig);
+}
+function withQuery(url, params) {
+  const extra = Object.entries(params || {}).filter(([, v]) => v !== null && v !== undefined && v !== '');
+  if (!extra.length) return url;
+  const u = new URL(url, location.href);
+  for (const [k, v] of extra) u.searchParams.set(k, String(v));
+  return u.pathname + u.search;
+}
+
 /**
  * Subscribe to a session event stream.
  * onState(view) gets every full state. onStatus(status, info) gets
- * 'connecting' | 'open' | 'reconnecting' | 'fatal' (info = {status, error}; no more retries).
- * A "bye" event (the hosted server ends each stream after a few minutes) reconnects at once,
- * silently: no 'connecting'/'reconnecting' status for that.
- * Returns { close() }.
+ * 'connecting' (first connect) | 'open' (a state arrived after a gap) | 'reconnecting' (3 s without a
+ * state while disconnected) | 'fatal' (info = {status, error, reason}; no more retries).
+ * Silent reconnects (no status change): "bye" (planned end: at once), "retry" (blob mode: this server
+ * instance does not hold the game) and "need-snapshot" (host stream, blob mode: calls
+ * opts.onNeedSnapshot(data), which resolves false when there is nothing to restore -> fatal 'no-snapshot').
+ * "retry" / "need-snapshot" back off while no state arrives: 150-400 ms for the first few, then growing
+ * to 5 s, and 15 s after 2 minutes, so phones left open on a game nobody hosts any more cost little.
+ * opts.giveUpMs (default 30 min; 3 min once the game showed its results; 0 = never): after that long
+ * with only "retry" answers, stop with fatal { status: 410, reason: 'expired' }.
+ * opts.params() -> extra query parameters, read again on every (re)connect (default: the game's highest
+ * known epoch and its tag, blob mode only). opts.events = { name: fn(data) } for other named events.
+ * Returns { close(), reconnect() }.
  */
-export function subscribe(url, onState, onStatus = () => {}) {
+export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
   let es = null, closed = false, timer = null, delay = 1000, byeAt = 0;
+  let warnTimer = null, warned = false, everState = false;
+  let misses = 0, lastStateAt = Date.now(), lastPhase = '', awaitingSnapshot = false;
+  const giveUpMs = opts.giveUpMs === undefined ? 30 * 60 * 1000 : opts.giveUpMs;
+  // Delay before the next try after a "retry" / "need-snapshot" answer (no state since the last one).
+  function missDelay() {
+    misses++;
+    if (misses <= 6) return jitter(150, 400);
+    const cap = Date.now() - lastStateAt > 120000 ? 15000 : 5000;
+    return Math.min(cap, 400 * Math.pow(2, misses - 6)) * jitter(0.75, 1.25);
+  }
+  function gaveUp() {
+    if (!giveUpMs) return false;
+    const limit = lastPhase === 'results' ? Math.min(giveUpMs, 3 * 60 * 1000) : giveUpMs;
+    return Date.now() - lastStateAt > limit;
+  }
+  const codeM = /\/api\/sessions\/([^/?]+)\//.exec(url);
+  const code = codeM ? decodeURIComponent(codeM[1]) : '';
   const quiet = () => Date.now() - byeAt < 5000;
-  function connect(silent = false) {
+  const params = () => {
+    if (opts.params) return opts.params();
+    const e = liveEpoch(code);
+    return e === null ? {} : { epoch: e, esig: liveEsig(code) };
+  };
+  // "Reconnecting" only after 3 s without a state: short blips stay invisible.
+  function markDown() {
+    if (warned || warnTimer || closed) return;
+    warnTimer = setTimeout(() => { warnTimer = null; if (!closed) { warned = true; onStatus('reconnecting'); } }, 3000);
+  }
+  function markUp() {
+    clearTimeout(warnTimer); warnTimer = null;
+    if (warned) { warned = false; onStatus('open'); }
+  }
+  function again(ms, cur) {
     if (closed) return;
-    if (!silent) onStatus('connecting');
-    const cur = new EventSource(url);
+    if (cur) cur.close();
+    if (es === cur) es = null;
+    clearTimeout(timer);
+    markDown();
+    timer = setTimeout(() => connect(), ms);
+  }
+  function fatal(cur, info) {
+    closed = true;
+    if (cur) cur.close();
+    clearTimeout(timer); clearTimeout(warnTimer);
+    onStatus('fatal', info || {});
+  }
+  function connect(first = false) {
+    if (closed) return;
+    if (es) { try { es.close(); } catch {} es = null; } // never leave an older stream open behind this one
+    if (first) onStatus('connecting');
+    const cur = new EventSource(withQuery(url, params()));
     es = cur;
-    cur.addEventListener('open', () => { if (es !== cur) return; delay = 1000; onStatus('open'); });
+    cur.addEventListener('open', () => { if (es === cur) delay = 1000; });
     cur.addEventListener('state', (e) => {
       if (es !== cur) return;
       let v; try { v = JSON.parse(e.data); } catch { return; }
       syncClock(v.serverNow);
+      noteLiveState(v);
+      misses = 0; lastStateAt = Date.now();
+      if (typeof v.phase === 'string') lastPhase = v.phase;
+      markUp();
+      if (!everState) { everState = true; onStatus('open'); }
       onState(v);
     });
+    for (const [name, fn] of Object.entries(opts.events || {})) {
+      cur.addEventListener(name, (e) => {
+        if (es !== cur) return;
+        let d; try { d = JSON.parse(e.data); } catch { return; }
+        try { fn(d); } catch {}
+      });
+    }
     cur.addEventListener('bye', () => {
       if (es !== cur || closed) return;
       byeAt = Date.now();
+      again(0, cur);
+    });
+    cur.addEventListener('retry', () => {
+      if (es !== cur || closed) return;
+      byeAt = Date.now();
+      if (gaveUp()) return fatal(cur, { status: 410, reason: 'expired', error: 'This game has ended' });
+      again(missDelay(), cur);
+    });
+    cur.addEventListener('need-snapshot', (e) => {
+      if (es !== cur || closed) return;
+      byeAt = Date.now();
       cur.close();
-      clearTimeout(timer);
-      connect(true);
+      es = null;
+      markDown();
+      let d = {}; try { d = JSON.parse(e.data); } catch {}
+      const wait = missDelay();
+      if (!opts.onNeedSnapshot) return again(wait, null);
+      awaitingSnapshot = true;
+      Promise.resolve().then(() => opts.onNeedSnapshot(d)).then((ok) => {
+        awaitingSnapshot = false;
+        if (closed) return;
+        if (ok === false) return fatal(null, { status: 410, reason: 'no-snapshot', error: 'This game has ended on the server' });
+        // A restore that worked: reconnect soon (the instance that took it is not necessarily the next one).
+        again(ok === true ? Math.min(wait, 200) : wait, null);
+      }, () => { awaitingSnapshot = false; again(Math.max(1000, wait), null); });
     });
     cur.addEventListener('fatal', (e) => {
       if (es !== cur) return;
-      closed = true;
-      cur.close();
       let info = {}; try { info = JSON.parse(e.data); } catch {}
-      onStatus('fatal', info);
+      fatal(cur, info);
     });
     cur.onerror = () => {
       if (closed || es !== cur) return;
       const silentRetry = quiet();
-      if (!silentRetry) onStatus('reconnecting');
+      markDown();
       if (cur.readyState === 2) { // CLOSED: browser gave up, retry ourselves
-        clearTimeout(timer);
-        timer = setTimeout(() => connect(silentRetry), silentRetry ? 250 : delay);
+        again(silentRetry ? 250 : delay, cur);
         if (!silentRetry) delay = Math.min(delay * 2, 10000);
       }
     };
   }
   const onVisible = () => {
-    if (document.visibilityState === 'visible' && !closed && es && es.readyState === 2) { clearTimeout(timer); delay = 1000; connect(); }
+    if (awaitingSnapshot) return; // a restore is running; it reconnects when it is done
+    if (document.visibilityState === 'visible' && !closed && (!es || es.readyState === 2)) { delay = 1000; again(0, es); }
   };
   document.addEventListener('visibilitychange', onVisible);
-  connect();
+  connect(true);
   return {
-    close() { closed = true; clearTimeout(timer); if (es) es.close(); document.removeEventListener('visibilitychange', onVisible); },
+    close() { closed = true; clearTimeout(timer); clearTimeout(warnTimer); if (es) es.close(); document.removeEventListener('visibilitychange', onVisible); },
+    reconnect() { if (!closed) again(0, es); },
   };
 }
 
@@ -196,23 +329,29 @@ export function subscribe(url, onState, onStatus = () => {}) {
 export function hostEventsUrl(code, key) {
   return '/api/sessions/' + encodeURIComponent(code) + '/events?role=host&key=' + encodeURIComponent(key);
 }
-/** Player event-stream URL. */
-export function playerEventsUrl(code, playerId, token) {
-  return '/api/sessions/' + encodeURIComponent(code) + '/events?role=player&playerId=' + encodeURIComponent(playerId) + '&token=' + encodeURIComponent(token);
+/** Player event-stream URL. gid (blob mode, from the /join answer) names the game behind the code. */
+export function playerEventsUrl(code, playerId, token, gid) {
+  return '/api/sessions/' + encodeURIComponent(code) + '/events?role=player&playerId=' + encodeURIComponent(playerId) + '&token=' + encodeURIComponent(token)
+    + (gid ? '&gid=' + encodeURIComponent(gid) : '');
 }
+const epochFields = (code) => ({ epoch: liveEpoch(code) ?? undefined, esig: liveEsig(code) ?? undefined });
 /** POST a host action: hostAction(code, key, {type:'openCard', ...}) -> {ok, state, ...} */
-export function hostAction(code, key, action) {
-  return api('/api/sessions/' + encodeURIComponent(code) + '/host', { method: 'POST', body: Object.assign({}, action, { key }) });
+export async function hostAction(code, key, action) {
+  const r = await api('/api/sessions/' + encodeURIComponent(code) + '/host', { method: 'POST', body: Object.assign({}, action, { key }, epochFields(code)) });
+  if (r && r.state) noteLiveState(r.state);
+  return r;
 }
-/** POST a player action: playerAction(code, {playerId, token}, {type:'buzz'}) */
-export function playerAction(code, creds, action) {
-  return api('/api/sessions/' + encodeURIComponent(code) + '/player', { method: 'POST', body: Object.assign({}, action, { playerId: creds.playerId, token: creds.token }) });
+/** POST a player action: playerAction(code, {playerId, token, gid?}, {type:'buzz'}) */
+export async function playerAction(code, creds, action) {
+  const r = await api('/api/sessions/' + encodeURIComponent(code) + '/player', { method: 'POST', body: Object.assign({}, action, { playerId: creds.playerId, token: creds.token, gid: creds.gid || undefined }, epochFields(code)) });
+  if (r && r.state) noteLiveState(r.state);
+  return r;
 }
 
 // ---------------------------------------------------------------- local storage
 function lsGet(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }
 function lsSet(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch {} }
-/** Phone credentials per game code: { playerId, token, name } */
+/** Phone credentials per game code: { playerId, token, name, gid? } */
 export function savePlayer(code, creds) { lsSet('buzzboard.player.' + code, creds); }
 export function loadPlayer(code) { return lsGet('buzzboard.player.' + code); }
 export function clearPlayer(code) { lsSet('buzzboard.player.' + code, null); }
@@ -317,6 +456,21 @@ export function avatarSvg(seed) {
   const ch = cheeks ? `<circle cx="20" cy="40" r="3" fill="#ff5d73" opacity=".35"/><circle cx="44" cy="40" r="3" fill="#ff5d73" opacity=".35"/>` : '';
   return `<svg class="avatar-svg" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="64" height="64" rx="18" fill="${bg}"/>${ex}${f}${ch}${e}${m}</svg>`;
 }
+// Blob mode: a team photo request can reach a server instance that does not hold the game (503). Try a few
+// more times. Only for games whose views carry an epoch (blob mode), so other modes are untouched.
+if (typeof document !== 'undefined') {
+  document.addEventListener('error', (e) => {
+    const img = e.target;
+    if (!img || img.tagName !== 'IMG') return;
+    const m = /\/api\/sessions\/(\d{4})\/avatars\//.exec(img.getAttribute('src') || '');
+    if (!m || liveEpoch(m[1]) === null) return;
+    const n = Number(img.dataset.bbRetry || 0);
+    if (n >= 8) return;
+    img.dataset.bbRetry = String(n + 1);
+    setTimeout(() => { img.src = withQuery(img.getAttribute('src'), { r: n + 1 }); }, jitter(200, 600));
+  }, true);
+}
+
 /** <span class="avatar"> with the team photo (team.avatarUrl) or a generated face. size in px. */
 export function teamAvatarHtml(team, size) {
   const style = size ? ` style="--avatar-size:${Number(size)}px"` : '';

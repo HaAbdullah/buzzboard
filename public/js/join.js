@@ -45,6 +45,11 @@ function codeError(msg) {
   }
 }
 
+// Hosted (blob mode): the server answered "reconnecting" for longer than api() keeps retrying (~6 s). From
+// here a wrong code and a host screen that is reconnecting or closed look the same, so say both.
+const BLIP_MSG = "Can't find that game right now. Check the code, or ask the host to check their screen, then try again.";
+const isBlip = (e) => e && e.status === 503 && e.data && e.data.retry === true;
+
 function hideResume() { const r = $('resume'); r.classList.add('hidden'); r.innerHTML = ''; }
 
 // This phone already has a team in this game: offer to carry on or start over as a new team.
@@ -70,11 +75,15 @@ async function checkCode(code) {
   state.busy = true;
   codeError('');
   hideResume();
+  // Blob mode can take a few seconds to find the game: show that something is happening.
+  const checking = setTimeout(() => { if (state.busy) $('code-error').textContent = 'Checking...'; }, 700);
   try {
     const saved = loadPlayer(code);
     const qs = saved && saved.playerId && saved.token
-      ? '?playerId=' + encodeURIComponent(saved.playerId) + '&token=' + encodeURIComponent(saved.token) : '';
+      ? '?playerId=' + encodeURIComponent(saved.playerId) + '&token=' + encodeURIComponent(saved.token)
+        + (saved.gid ? '&gid=' + encodeURIComponent(saved.gid) : '') : '';
     const info = await api('/api/sessions/' + encodeURIComponent(code) + qs);
+    clearTimeout(checking); codeError('');
     if (!info || !info.exists) {
       if (saved) clearPlayer(code);
       codeError('We could not find a game with that code. Check the big screen and try again.');
@@ -89,8 +98,10 @@ async function checkCode(code) {
     }
     goToPhoto();
   } catch (e) {
-    codeError(e.status === 0 ? 'Cannot reach the game. Check your Wi-Fi and try again.' : (e.message || 'Something went wrong. Try again.'));
-  } finally { state.busy = false; }
+    clearTimeout(checking);
+    codeError(e.status === 0 ? 'Cannot reach the game. Check your Wi-Fi and try again.'
+      : isBlip(e) ? BLIP_MSG : (e.message || 'Something went wrong. Try again.'));
+  } finally { clearTimeout(checking); state.busy = false; }
 }
 
 input.addEventListener('input', () => {
@@ -166,10 +177,11 @@ $('name-form').addEventListener('submit', async (ev) => {
   const btn = $('join-submit'); btn.disabled = true; btn.textContent = 'Joining...';
   try {
     const r = await api('/api/sessions/' + encodeURIComponent(state.code) + '/join', { method: 'POST', body: { name, avatar: state.avatar } });
-    savePlayer(state.code, { playerId: r.playerId, token: r.token, name: r.name });
+    savePlayer(state.code, { playerId: r.playerId, token: r.token, name: r.name, gid: r.gid || undefined });
     location.href = '/play/' + state.code;
   } catch (e) {
-    $('name-error').textContent = e.status === 404 ? 'That game just ended. Check the code and try again.' : (e.message || 'Could not join. Try again.');
+    $('name-error').textContent = e.status === 404 ? 'That game just ended. Check the code and try again.'
+      : isBlip(e) ? BLIP_MSG : (e.message || 'Could not join. Try again.');
     btn.disabled = false; btn.textContent = 'Join the game'; state.busy = false;
   }
 });

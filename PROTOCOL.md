@@ -21,8 +21,10 @@ Contents
 13. `base.css` reference
 14. Changelog
 
-Two deployments run the same code: **local** (`node server.js`: files + memory, no passcode) and **hosted**
-(Vercel + Upstash Redis, host passcode; see README "Hosting on Vercel"). Differences are marked *(hosted)*.
+Three deployments run the same code: **local** (`node server.js`: files + memory, no passcode) and two **hosted**
+ones with a host passcode (see README "Hosting on Vercel"): **blob** (Vercel Blob for saved data, live games in
+function memory backed up by the host screen - the default on Vercel) and **redis** (Upstash Redis for everything).
+Differences are marked *(hosted)* (both), *(blob)* or *(redis)*.
 
 ---
 
@@ -148,6 +150,9 @@ Every error is `{ "error": "Friendly message" }` with a proper status code (sect
 or `http://localhost:<port>` when there is no network.
 *(hosted)* `{ "hosted": true, "maxUploadBytes": 4194304, "port": null, "lanUrls": [], "preferredUrl": "https://<public host>" }`
 (origin from `X-Forwarded-Proto` + `X-Forwarded-Host`). Use `serverInfo()` / `maxUploadBytes()` from common.js.
+Every mode also sends `"mode": "local" | "blob" | "redis"` and the editor's autosave pacing
+`"saveDebounceMs"` (wait after the last edit) and `"saveMaxWaitMs"` (cap after the first unsaved edit, 0 = none):
+700 / 0, *(blob)* 5000 / 20000 (every save is a Blob write).
 
 ### Host passcode *(hosted)*
 On the hosted site these need the host cookie: every `/api/games*` call, `POST /api/uploads`, `POST /api/sessions`.
@@ -199,6 +204,9 @@ Body: the **raw file bytes** (not JSON, not multipart). `Content-Type` must be o
 
 SVG is **not** accepted. Max 25 MB (`413`); *(hosted)* max **4 MB** (`413 "Files can be up to 4 MB on the hosted site"`,
 Vercel refuses bodies over 4.5 MB). Wrong type -> `415`. Empty -> `400`. The client filename is ignored.
+*(blob)* Names carry a short server tag: `/uploads/lq2x0a-3f9c0e1d2b4a5c6d-0a1b2c3d4e5f.png` (12 hex = HMAC of the part
+before it, keyed from the Blob token). `GET /uploads/<name>` with a missing or wrong tag is `404` at once, without a
+Blob read; 404s carry `CDN-Cache-Control: public, max-age=60`, and each instance remembers misses for 5 minutes.
 Use `uploadFile(file)` from common.js: it checks `maxUploadBytes` from `/api/info` before sending.
 
 ## 5. Live sessions
@@ -208,6 +216,10 @@ A session expires after 6 hours without activity (clients get a `fatal` event wi
 *(hosted)* Sessions live in Redis (6 hour TTL, refreshed on every change) and are shared by all server instances;
 `joinUrl` is fixed when the session is created, from the public origin of that request.
 
+*(blob)* Sessions live in the memory of one server instance; the host screen keeps a signed backup.
+See **"Blob mode: host authority"** at the end of this section - every page that talks to a live game must follow it
+(common.js does it for you).
+
 ### `POST /api/sessions` -> `201 { "code": "4821", "hostKey": "32 hex chars" }`
 Body: `{ "gameId": "...", "mode": "phones" | "manual" }`. The game is **snapshotted** - edits made in the
 editor afterwards do not affect the running session (start a new session to pick them up).
@@ -215,6 +227,7 @@ Errors: 400 bad id/mode, 404 game not found.
 
 Store the result with `saveHostSession(gameId, { code, hostKey, mode })` so a host page refresh can reconnect
 (check it with `GET /api/sessions/:code` first; if `exists` is false, clear it).
+*(blob)* The answer also has `snapshot` (signed, see below) and `game` (the session's board, for restores).
 
 ### `GET /api/sessions/:code` -> `200`
 ```json
@@ -255,6 +268,9 @@ Body: `{ "name": "Owls", "avatar": null | "data:image/(png|jpeg|webp|gif);base64
 - Errors: 404 no session, 409 `"This game doesn't use phones"` (manual mode), 409 game full (40 teams), 400 bad name/photo, 413 photo too big.
 
 Save with `savePlayer(code, { playerId, token, name })`, then go to `/play/<code>`.
+*(blob)* The answer also has `"gid"` (16 characters, names this game behind the 4-digit code): keep it with the
+credentials (`savePlayer(code, { playerId, token, name, gid })`) and send it on the phone stream (`&gid=`), on
+`/player` POSTs (`"gid"`) and on the join page's `GET /api/sessions/:code?playerId=..&token=..&gid=..` check.
 
 ### `GET /api/sessions/:code/avatars/:teamId` -> image bytes
 Team photos are **not** inlined in state; views give `avatarUrl` (`/api/sessions/4821/avatars/t3?v=1`) or null.
@@ -269,6 +285,72 @@ Errors: 403 bad credentials, 404 no session, 400/409 from the rules.
 
 The `state` in the POST response is a convenience; the same state also arrives on the SSE stream.
 Buzz order is **server arrival order**.
+
+### Blob mode: host authority *(blob)*
+
+A live game exists in the memory of server instances only. Vercel may run more than one instance, route any request
+to any of them and recycle them at any time, so:
+
+- **Authority.** Only the instance that currently holds an open **host** event stream for a game ("attached") applies
+  changes (host and player actions, joins, presence) and serves phone streams and `GET /api/sessions/:code`. Every
+  other instance answers quickly with **`503 { "error": "Reconnecting…", "retry": true }`**, and event streams get one
+  `event: retry` (`data: {}`) and end. Send the same request again after 120-350 ms (`api()` does, up to 25 times);
+  reconnect a stream after 150-400 ms (`subscribe()` does). `GET .../avatars/:teamId` is served by any instance that
+  has the photo, else the same 503.
+- **rev / epoch.** `rev` counts changes, `epoch` counts host attachments. Both views carry `rev`, `epoch` and
+  `esig` (the server's 22-character tag for that epoch of that game). Clients remember the highest `epoch` they have
+  seen, with its `esig`, and send both with **every** live request: as `"epoch"` / `"esig"` in POST bodies, as
+  `?epoch=&esig=` on event streams and `GET /api/sessions/:code`. An attached instance that sees a higher epoch than
+  its own knows another instance took over: it steps down at once (its host and phone streams get `bye`) and answers
+  `retry`. **Only a proven epoch counts:** one whose `esig` is right, or one sent with the host key (host stream,
+  `/restore`, `/ping`). Anything else is ignored, so knowing the code (or joining as a team) is not enough to knock
+  the live instance over. No change is ever applied by an instance that is not attached.
+- **Game id.** Codes are unique per instance only. A phone request whose `gid` does not match the game an instance
+  holds under that code gets `retry` (stream) / `503 retry` (POST, status check), never `403 unknown-player`.
+- **Host stream:** `GET /api/sessions/:code/events?role=host&key=<hostKey>&epoch=<highest seen>&rev=<snapshot.rev>&sepoch=<snapshot.epoch>&ghash=<gameHash held>`.
+  The instance attaches when it has the game with the right key and its copy is at least as new as the host's
+  snapshot, comparing `(epoch, rev)` in that order; the new epoch is `max(own, epoch) + 1`. Otherwise it sends one
+  `event: need-snapshot`, `data: { "haveRev": n | null, "haveEpoch": n | null }`, and ends the stream (never `fatal`).
+  The host page then POSTs `/restore` and reconnects. On attach the host gets, in this order: `event: game`
+  `{ "hash", "game" }` (only when `ghash` differs), one `event: avatar` per team photo
+  `{ "teamId", "v", "dataUrl", "sig" }` (again for every new or changed photo later), then `state`.
+- **Host states carry the backup.** Every host view (stream and POST answers) has `snapshot`, `attachId`, `rev`,
+  `epoch`, `esig`. Players never get `snapshot`, `attachId`, team tokens or the host key.
+  `snapshot = { "v": 1, "code", "rev", "epoch", "esig", "at", "gameHash", "state", "sig" }`: `state` is the full internal
+  session without the board and without photos (photos are `"stored"`/null): host key, team tokens, scores, used
+  tiles, picker, card and final state; a running timer is `{ "running": true, "remainingMs", "endsAt": null }`.
+  `at` is the server time it was made, `gameHash` = sha256 of the board's canonical JSON, `sig` = HMAC-SHA256 (key
+  derived from the Blob token) of the canonical JSON (sorted keys) of everything else. Treat it as opaque: keep the
+  newest by `(epoch, rev)`, store it, send it back unchanged.
+- **`POST /api/sessions/:code/restore`** `{ "key", "epoch", "snapshot", "game", "avatars": [avatar events] }`
+  (body up to 4.4 MB) -> `200 { "ok": true, "adopted": bool, "rev", "epoch", "esig" }`. The instance checks the signature,
+  that `snapshot.state.hostKey` is `key` and that `game` matches `gameHash` (it may be left out when the instance
+  already has that board), and adopts the snapshot when it does not have the game or its copy is older by
+  `(epoch, rev)`. Running timers are re-based: `endsAt = now + remainingMs - (now - at)`. Phones show as
+  disconnected until they reconnect. Idempotent. Errors: `403` bad signature / key, `400` snapshot for another code
+  or board missing (another instance may still have the board: not final), `410` snapshot older than 6 hours (the game
+  has ended; drop the backup), `413` too big (send again without photos), `503 retry` when the same code holds a
+  different game on that instance that had a host stream in the last 10 minutes (an older, abandoned one is replaced).
+- **`POST /api/sessions/:code/ping`** `{ "key", "epoch", "esig", "rev", "aid" }` every 3 s from the host page (any instance
+  may get it; do not retry) -> `200 { "ok": true, "known": bool, "attached": bool, "epoch", "rev" }` or
+  `{ "ok": true, "demoted": true }`. A higher `epoch` makes an attached instance step down; a lower one is just
+  answered; the same epoch with a different `aid` (the `attachId` of the host's latest state) makes an instance that
+  attached more than 5 s ago step down. `403` bad key.
+- **Phones away from the authority.** When an instance has had no host stream for 5 s it ends its phone streams
+  with `bye`, so the phones find the instance that has the game. It keeps its copy (the host can come back to it at
+  once) and forgets it after 6 hours without use.
+- **Back-off.** `retry` and `need-snapshot` are answered quickly, so clients back off while no `state` arrives:
+  150-400 ms for the first 6, then doubling up to 5 s, and up to 15 s after 2 minutes without a state. A phone stops
+  (`fatal`, reason `expired`) after 30 minutes of only `retry` answers, or 3 minutes once the game showed its results.
+  The host screen never stops on its own. After a successful `/restore` the host reconnects within 200 ms.
+- **Host page refresh.** The host page keeps `{ snap, aid }`, the board and the photos in localStorage
+  (`buzzboard.snap.<code>`, `buzzboard.snapgame.<code>`, `buzzboard.snapav.<code>`; photos are dropped first when
+  storage is full, and when even the snapshot does not fit the old one is removed, because resuming from an older
+  copy would roll the game back). On load, a saved snapshot younger than 6 hours is enough to offer "Resume game in
+  progress" without asking the server; backups of codes this browser no longer hosts, or older than 6 hours, are
+  deleted. One instance without the game proves nothing (routing is random): only after `need-snapshot` answers the
+  page cannot serve (no snapshot, or `400` from `/restore`) keep coming for 15 s and 10 tries does the page show "This
+  game has ended on the server" with "Start a new game". The saved host key is kept until a new game is started.
 
 ## 6. Host actions
 
@@ -515,7 +597,7 @@ by sending `skipIntro` after its animation.
 | 415 | upload type not allowed |
 | 429 | *(hosted)* too many passcode attempts (10 per 10 minutes) |
 | 500 | unexpected server error (`"Something went wrong on the server"`) |
-| 503 | *(hosted)* database unreachable, or the game was busy for 3 s (try again) |
+| 503 | *(redis)* database unreachable, or the game was busy for 3 s (try again). *(blob)* `{ error: "Reconnecting…", retry: true }`: this server instance does not hold the live game right now - send the request again (`api()` does); also storage busy after a write conflict |
 
 Body is always `{ "error": "Friendly sentence-case message" }` - safe to show in a `toast(err.message, {kind:'error'})`.
 `api()` throws `ApiError` with `.status` and `.message`.
@@ -539,7 +621,7 @@ Body is always `{ "error": "Friendly sentence-case message" }` - safe to show in
 `POST /join` -> `savePlayer(code, ...)` -> `location = '/play/' + code`.
 
 **Play page** (`/play/<code>`) - `creds = loadPlayer(code)` (none -> `/join?code=<code>`).
-`subscribe(playerEventsUrl(code, creds.playerId, creds.token), render, onStatus)`; on `fatal`:
+`subscribe(playerEventsUrl(code, creds.playerId, creds.token, creds.gid), render, onStatus)`; on `fatal`:
 `clearPlayer(code)` and show a friendly message (by `reason`) with a "Join again" link (`/join?code=<code>` when the game is still running). Buzz button -> `playerAction(code, creds, {type:'buzz'})`.
 Use `me.canBuzz / isActive / lockedOut / canWager / final.canAnswer` to choose the screen. Vibrate on buzz win if available.
 
@@ -553,7 +635,7 @@ Media: `uploadFile(file)` then set `card.media = { kind, url }`. Use `TIME_LIMIT
 ```js
 import {
   api, ApiError, uploadFile, serverInfo, maxUploadBytes, uploadLimitText, authStatus, loginUrl,
-  subscribe, hostEventsUrl, playerEventsUrl, hostAction, playerAction,
+  subscribe, hostEventsUrl, playerEventsUrl, hostAction, playerAction, liveEpoch, liveEsig, noteLiveState, noteLiveEpoch,
   syncClock, serverTime, timerRemainingMs, timerFraction, formatClock,
   savePlayer, loadPlayer, clearPlayer, saveHostSession, loadHostSession, clearHostSession,
   escapeHtml, sanitizeRich, renderRich, richToText, isCardEmpty, formatPoints,
@@ -565,16 +647,17 @@ import {
 
 | export | signature / returns | notes |
 | --- | --- | --- |
-| `api(path, {method, body, authRedirect = true})` | `Promise<json>` | JSON in/out; throws `ApiError(status, message, data)`; status 0 = network error. On `401 {auth:true}` goes to `/login?next=...` (unless `authRedirect: false`) |
+| `api(path, {method, body, authRedirect = true, retry = true})` | `Promise<json>` | JSON in/out; throws `ApiError(status, message, data)`; status 0 = network error. On `401 {auth:true}` goes to `/login?next=...` (unless `authRedirect: false`). For `/api/sessions/...` a `503 {retry:true}` is sent again after 120-350 ms, up to 25 tries (*(blob)*; never happens elsewhere) |
 | `uploadFile(file)` | `Promise<"/uploads/...">` | raw upload with the file's MIME type; checks `maxUploadBytes()` client-side first (25 MB, hosted 4 MB) |
 | `serverInfo()` | `Promise<info \| null>` | `GET /api/info`, once per page |
 | `maxUploadBytes()` / `uploadLimitText()` | number / `"4 MB"` | from the last `serverInfo()` (default 25 MB) |
 | `authStatus()` | `Promise<{hosted, claimed, authed}>` | `GET /api/auth`; never redirects |
 | `loginUrl(next?)` | string | `/login?next=<current page>` |
-| `subscribe(url, onState, onStatus)` | `{ close() }` | onStatus(`'connecting'`/`'open'`/`'reconnecting'`/`'fatal'`, info). Auto-reconnects (backoff to 10 s, and on tab becoming visible). On `bye` reconnects at once without any status change. Stops after `fatal`. Calls `syncClock` |
-| `hostEventsUrl(code, key)` / `playerEventsUrl(code, playerId, token)` | string | SSE URLs |
-| `hostAction(code, key, action)` | `Promise<{ok, state, ...}>` | |
-| `playerAction(code, {playerId, token}, action)` | `Promise<{ok, state, ...}>` | |
+| `subscribe(url, onState, onStatus, opts?)` | `{ close(), reconnect() }` | onStatus(`'connecting'` (first connect) / `'open'` (a state arrived after a gap) / `'reconnecting'` (only after 3 s without a state) / `'fatal'`, info). Auto-reconnects (backoff to 10 s, and on tab becoming visible). Silent reconnects: `bye` at once, `retry` with back-off (150-400 ms for the first 6, then up to 5 s, 15 s after 2 min without a state), `need-snapshot` after `await opts.onNeedSnapshot(data)` (`true` = restored, reconnect within 200 ms; `'again'` = reconnect with back-off; `false` = nothing to restore -> `fatal` with `reason: 'no-snapshot'`, status 410). `opts.giveUpMs` (default 30 min, 3 min after a `results` state; 0 = never): only `retry` for that long -> `fatal` `expired`. `opts.params()` = query parameters added on every (re)connect (default: `epoch` + `esig` = highest seen for that code, *(blob)* only). `opts.events = { name: fn(data) }` for other events (`game`, `avatar`). Stops after `fatal`. Calls `syncClock` and `noteLiveState` |
+| `hostEventsUrl(code, key)` / `playerEventsUrl(code, playerId, token, gid?)` | string | SSE URLs (`gid` *(blob)*, from the `/join` answer) |
+| `hostAction(code, key, action)` | `Promise<{ok, state, ...}>` | adds `epoch`, `esig` *(blob)* |
+| `playerAction(code, {playerId, token, gid?}, action)` | `Promise<{ok, state, ...}>` | adds `epoch`, `esig`, `gid` *(blob)* |
+| `liveEpoch(code)` / `liveEsig(code)` / `noteLiveState(view)` / `noteLiveEpoch(code, n, esig)` | number / string or null | highest epoch seen per game code and its tag (null outside blob mode) |
 | `serverTime()` | ms | `Date.now()` corrected by the last `serverNow` |
 | `timerRemainingMs(timer)` | ms or null | null = unlimited |
 | `timerFraction(timer)` | 0..1 | 1 when unlimited |
@@ -654,6 +737,37 @@ The full class list with one-line descriptions is the comment at the top of `pub
 ```
 
 ## 14. Changelog
+
+**Blob mode (Vercel Blob + host-authority live games)**
+- New third mode, *(blob)*: on when `BLOB_READ_WRITE_TOKEN` is set and no Redis credentials are (Redis wins).
+  Games and the passcode in one private blob `bb/data.json` (conditional writes), uploads in `bb/uploads/`, live games
+  in function memory. Same endpoints and passcode UX as Redis mode; the cookie key is derived from the Blob token
+  and the passcode salt (changing the passcode signs everyone out).
+- `GET /api/info` gains `mode`, `saveDebounceMs`, `saveMaxWaitMs` (all modes; blob 5000 / 20000, others 700 / 0).
+  The editor follows them and still saves at once on Play / Preview / Print / Back / leaving the page.
+- *(blob)* `POST /api/sessions` also answers `snapshot` and `game`.
+- *(blob)* New `POST /api/sessions/:code/restore` and `POST /api/sessions/:code/ping`; new answer
+  `503 { error: "Reconnecting…", retry: true }` on every live endpoint of an instance that does not hold the game.
+- *(blob)* New stream events: `retry` (reconnect with back-off: 150-400 ms at first, up to 5 s / 15 s), `need-snapshot`
+  (host only: restore, then reconnect), `game` and `avatar` (host only). New stream query parameters `epoch` and
+  `esig` (both roles), `gid` (player), `rev`, `sepoch`, `ghash` (host).
+- *(blob)* Views gain `rev`, `epoch` and `esig`; host views also `snapshot` and `attachId` (never sent to phones).
+  Clients send the highest `epoch` seen and its `esig` with every live request (`"epoch"`/`"esig"` in bodies,
+  `?epoch=&esig=` on GETs and streams). Only a tagged epoch (or one sent with the host key) makes an instance step down.
+- *(blob)* `POST /join` also answers `gid`; phones send it back (`gid`) so two games with the same code on different
+  instances answer `retry` instead of "team is gone". `/restore` answers `esig` too, refuses snapshots older than 6 h
+  (`410`) and replaces a different game with the same code only after 10 minutes without its host.
+- *(blob)* `/uploads/*` also sends `CDN-Cache-Control: public, max-age=31536000, immutable`. Upload names carry a
+  12-hex server tag; untagged / wrongly tagged names are `404` without a Blob read (404s: `CDN-Cache-Control:
+  public, max-age=60`).
+- *(blob)* Editor: no save on window blur; a `401` while saving keeps the edits and asks to sign in again in a new tab
+  (saving resumes when the window gets focus back) instead of jumping to `/login`.
+- common.js: `api()` retries `retry: true` answers on `/api/sessions/...`; `subscribe()` gets `opts`
+  (`params`, `onNeedSnapshot`, `events`), handles `retry` / `need-snapshot`, reports `'reconnecting'` only after 3 s
+  without a state and `'connecting'` only for the first connect, never leaves an older EventSource open, takes
+  `opts.giveUpMs`, and returns `reconnect()` too; new `liveEpoch`, `liveEsig`, `noteLiveState`, `noteLiveEpoch(code, n, esig)`;
+  `playerEventsUrl(code, playerId, token, gid?)`; team photos that fail with a blob-mode game are retried a few times.
+  None of this changes anything in local or Redis mode (they never send `retry`, `epoch` or snapshots).
 
 **Hosted mode (Vercel + Upstash Redis)**
 - New: `GET /api/auth`, `POST /api/auth/setup | login | logout | change` and the `401 { error, auth: true }` answer
