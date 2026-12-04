@@ -281,8 +281,9 @@ test('blob: seed import, passcode claim race and games CRUD across instances', a
     assert.equal(info.data.hosted, true);
     assert.equal(info.data.mode, 'blob');
     assert.equal(info.data.maxUploadBytes, 4 * 1024 * 1024);
-    assert.equal(info.data.saveDebounceMs, 5000);
-    assert.equal(info.data.saveMaxWaitMs, 20000);
+    assert.equal(info.data.saveDebounceMs, 20000);
+    assert.equal(info.data.saveMaxWaitMs, 120000);
+    assert.equal(info.data.saveMinGapMs, 60000);
     assert.deepEqual(info.data.lanUrls, []);
     assert.equal(info.data.preferredUrl, 'https://buzz.example.test');
 

@@ -35,7 +35,13 @@ const UPLOAD_LIMIT = 25 * 1024 * 1024;
 const HOSTED_UPLOAD_LIMIT = 4 * 1024 * 1024; // Vercel refuses request bodies over 4.5 MB
 const RESTORE_BODY_LIMIT = 4400 * 1024;      // blob mode: snapshot + game + team photos, under Vercel's 4.5 MB
 // Editor autosave pacing (GET /api/info). Blob mode saves less often: every save is a Blob write.
-const SAVE_PACING = { default: { saveDebounceMs: 700, saveMaxWaitMs: 0 }, blob: { saveDebounceMs: 5000, saveMaxWaitMs: 20000 } };
+// Blob mode: wait 20 s after the last edit (at most 2 min after the first unsaved one), and never sooner than
+// 60 s after the last save (saveMinGapMs), so 30 minutes of editing are at most ~30 automatic saves (the
+// editor still saves at once on Save now, Ctrl+S, Play, Preview, Print, Back and when the page is left).
+const SAVE_PACING = {
+  default: { saveDebounceMs: 700, saveMaxWaitMs: 0, saveMinGapMs: 0 },
+  blob: { saveDebounceMs: 20000, saveMaxWaitMs: 120000, saveMinGapMs: 60000 },
+};
 const FAKE_BLOB_TOKEN = 'fake-blob-token-for-local-testing-only';
 
 const MIME = {
@@ -479,32 +485,45 @@ function createApp(opts = {}) {
     }
     if (p === '/api/auth' || p.startsWith('/api/auth/')) return authApi(req, res, p, m);
 
-    if (hosted && needsHost(p, m) && !(await auth.check(req))) {
-      drain(req);
-      return fail(res, 401, 'Sign in with the host passcode first', { auth: true });
+    // Blob mode: calls that read data.json anyway check the cookie against the cached passcode record even
+    // when it is old, and confirm it against the record they read (guard) before answering or writing:
+    // no extra Blob read per editor save.
+    let opt = {};
+    if (hosted && needsHost(p, m)) {
+      const lazy = blobMode && (p === '/api/games' || p.startsWith('/api/games/') || p === '/api/sessions');
+      const a = lazy ? await auth.checkLazy(req) : { ok: await auth.check(req), confirm: false };
+      if (!a.ok) {
+        drain(req);
+        return fail(res, 401, 'Sign in with the host passcode first', { auth: true });
+      }
+      if (a.confirm) {
+        opt = { guard: (data) => {
+          if (!auth.checkWith(req, data.auth)) throw Object.assign(new HttpError(401, 'Sign in with the host passcode first'), { extra: { auth: true } });
+        } };
+      }
     }
 
     if (p === '/api/games') {
-      if (m === 'GET') return send(res, 200, await games.list());
+      if (m === 'GET') return send(res, 200, await games.list(opt));
       if (m === 'POST') {
         const body = await readJson(req, GAME_BODY_LIMIT);
-        return send(res, 201, await games.create(body));
+        return send(res, 201, await games.create(body, opt));
       }
       return fail(res, 405, 'Method not allowed');
     }
     if ((mm = /^\/api\/games\/([^/]+)\/duplicate$/.exec(p))) {
       if (m !== 'POST') return fail(res, 405, 'Method not allowed');
-      return send(res, 201, await games.duplicate(dec(mm[1])));
+      return send(res, 201, await games.duplicate(dec(mm[1]), opt));
     }
     if ((mm = /^\/api\/games\/([^/]+)$/.exec(p))) {
       const id = dec(mm[1]);
       if (!storeLib.isValidId(id)) return fail(res, 400, 'Invalid game id');
-      if (m === 'GET') return send(res, 200, await games.get(id));
+      if (m === 'GET') return send(res, 200, await games.get(id, opt));
       if (m === 'PUT') {
         const body = await readJson(req, GAME_BODY_LIMIT);
-        return send(res, 200, await games.update(id, body));
+        return send(res, 200, await games.update(id, body, opt));
       }
-      if (m === 'DELETE') { await games.remove(id); return send(res, 200, { ok: true }); }
+      if (m === 'DELETE') { await games.remove(id, opt); return send(res, 200, { ok: true }); }
       return fail(res, 405, 'Method not allowed');
     }
 
@@ -531,7 +550,7 @@ function createApp(opts = {}) {
       const body = await readJson(req);
       if (!storeLib.isValidId(body.gameId)) return fail(res, 400, 'Invalid game id');
       if (!S.MODES.includes(body.mode)) return fail(res, 400, 'mode must be "phones" or "manual"');
-      const game = await games.get(body.gameId);
+      const game = await games.get(body.gameId, opt);
       const hostKey = crypto.randomBytes(16).toString('hex');
       const origin = hosted ? publicOrigin(req) : null;
       const s = await live.create((code) => {
@@ -556,6 +575,9 @@ function createApp(opts = {}) {
         if (isRetry(s)) return send(res, 503, RETRY_BODY);
         if (!s) return send(res, 200, { exists: false });
         const out = { exists: true, code: s.code, title: s.game.title, theme: s.game.theme, phase: s.phase, mode: s.mode, teamCount: s.teams.length };
+        // Blob mode: the epoch of the copy that answered (a phone whose stream is on an instance whose lease is out
+        // asks this to find out whether another instance serves the game now).
+        if (live.liveTag) Object.assign(out, live.liveTag(code));
         // Optional credential check for the join page's "Continue as <name>" offer.
         const qp = url.searchParams.get('playerId');
         if (qp !== null) {
@@ -589,6 +611,8 @@ function createApp(opts = {}) {
       if (!/^[0-9]{4}$/.test(code)) { drain(req); return gone(); }
       const body = await readJson(req, sub === '/restore' ? RESTORE_BODY_LIMIT : SMALL_BODY_LIMIT);
       const ctx = { epoch: body.epoch, esig: body.esig, gid: body.gid };
+      // Blob mode: a host action names the attachment the host screen shows (aid) and carries the host key.
+      if (sub === '/host') Object.assign(ctx, { key: body.key, aid: body.aid });
 
       if (blobOnly) {
         const r = sub === '/restore' ? await live.restore(code, body) : await live.ping(code, body);
@@ -642,8 +666,11 @@ function createApp(opts = {}) {
       const raw = e && (Number.isInteger(e.status) ? e.status : e.statusCode);
       const status = Number.isInteger(raw) && raw >= 400 && raw < 600 ? raw : 500;
       if (status === 500) console.error('[buzzboard]', e);
+      else if (e.storage && e.cause) console.error('[buzzboard] storage unavailable (' + e.storage + '):', e.cause.message || e.cause); // the SDK's own words, for the logs
       if (res.headersSent) { try { res.end(); } catch {} return; }
-      return fail(res, status, status === 500 ? 'Something went wrong on the server' : e.message);
+      // e.storage (blob mode): the store is over its monthly limit / rate limited (lib/blob-adapter.js).
+      const extra = e.extra || (e.storage ? { storage: e.storage } : undefined);
+      return fail(res, status, status === 500 ? 'Something went wrong on the server' : e.message, extra);
     }
   }
 

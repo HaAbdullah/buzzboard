@@ -34,15 +34,21 @@ const jitter = (lo, hi) => lo + Math.random() * (hi - lo);
  * Live-game calls (/api/sessions/...) answered with 503 { retry: true } (blob mode: this server instance
  * does not hold the game right now) are sent again after 120-350 ms, up to 25 times (~6 s), before the
  * error is thrown. The first try goes out at once, so nothing is slower when the first answer is good.
+ * fastRetry: the first 5 of those waits are only 0-10 ms, the rest 30-80 ms (buzzes: a wrong route must not
+ * cost the race, and a press should not be lost to bad luck within its ~1.5 s).
+ * maxRetryMs: stop retrying once this long has passed since the first try (buzzes: ~1.5 s; an older press
+ * is worth nothing).
+ * body may be a function: it is called again for every try (host actions: the attachment id can change
+ * while an answer says "retry").
  */
-export async function api(path, { method = 'GET', body, authRedirect = true, retry = true } = {}) {
+export async function api(path, { method = 'GET', body, authRedirect = true, retry = true, fastRetry = false, maxRetryMs = 0 } = {}) {
   const opts = { method, headers: {} };
-  if (body !== undefined) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
+  const bodyOf = typeof body === 'function' ? body : () => body;
+  if (body !== undefined) opts.headers['Content-Type'] = 'application/json';
   const canRetry = retry && /^\/api\/sessions\//.test(path);
+  const t0 = Date.now();
   for (let attempt = 1; ; attempt++) {
+    if (body !== undefined) opts.body = JSON.stringify(bodyOf());
     let res;
     try {
       res = await fetch(path, opts);
@@ -56,8 +62,10 @@ export async function api(path, { method = 'GET', body, authRedirect = true, ret
       location.href = loginUrl();
       return new Promise(() => {}); // the page is going away
     }
-    if (res.status === 503 && data && data.retry === true && canRetry && attempt < RETRY_ATTEMPTS) {
-      await sleep(jitter(120, 350));
+    // (With maxRetryMs the time is the limit, up to 40 tries.)
+    if (res.status === 503 && data && data.retry === true && canRetry && attempt < (maxRetryMs > 0 ? 40 : RETRY_ATTEMPTS)
+        && !(maxRetryMs > 0 && Date.now() - t0 >= maxRetryMs)) {
+      await sleep(fastRetry ? (attempt <= 5 ? jitter(0, 10) : jitter(30, 80)) : jitter(120, 350));
       continue;
     }
     if (!res.ok) throw new ApiError(res.status, (data && data.error) || 'Request failed (' + res.status + ')', data);
@@ -188,25 +196,48 @@ function withQuery(url, params) {
  * Silent reconnects (no status change): "bye" (planned end: at once), "retry" (blob mode: this server
  * instance does not hold the game) and "need-snapshot" (host stream, blob mode: calls
  * opts.onNeedSnapshot(data), which resolves false when there is nothing to restore -> fatal 'no-snapshot').
- * "retry" / "need-snapshot" back off while no state arrives: 150-400 ms for the first few, then growing
- * to 5 s, and 15 s after 2 minutes, so phones left open on a game nobody hosts any more cost little.
+ * "retry" / "need-snapshot" are answered again after 150-400 ms while a state arrived in the last 60 s (it
+ * is usually just a request that reached the wrong server instance); only after that does the wait grow to
+ * 5 s, and 15 s after 2 minutes, so phones left open on a game nobody hosts any more cost little. A "retry"
+ * with { away: true } (the server holds the game, its host is just away) keeps the wait at 1-2 s for up to
+ * 10 minutes since the last state, so the page is back within a second or two of the host.
+ * An action answer (hostAction / playerAction) with a higher epoch than this stream's states reconnects the
+ * stream (blob mode: it is on an instance that lost the game). After "away" { away: true } (the stream's
+ * instance has had no word from its host for 30 s) the page asks GET /api/sessions/:code every ~5 s until a
+ * state or { away: false } arrives, and moves when an answer names a higher epoch.
+ * Any stream error (network drop) closes the EventSource and reconnects through connect(), so the query
+ * parameters (epoch, snapshot rev...) are always current: the browser's own reconnect would reuse the URL
+ * the stream was opened with.
  * opts.giveUpMs (default 30 min; 3 min once the game showed its results; 0 = never): after that long
  * with only "retry" answers, stop with fatal { status: 410, reason: 'expired' }.
  * opts.params() -> extra query parameters, read again on every (re)connect (default: the game's highest
  * known epoch and its tag, blob mode only). opts.events = { name: fn(data) } for other named events.
- * Returns { close(), reconnect() }.
+ * Returns { close(), reconnect(), live(), whenLive(ms) }: live() is true while the current stream has
+ * delivered a state; whenLive(ms) resolves true once it has (false after ms).
  */
 export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
   let es = null, closed = false, timer = null, delay = 1000, byeAt = 0;
   let warnTimer = null, warned = false, everState = false;
-  let misses = 0, lastStateAt = Date.now(), lastPhase = '', awaitingSnapshot = false;
+  let misses = 0, lastStateAt = Date.now(), lastPhase = '', awaitingSnapshot = false, awayAt = 0;
+  let live = false, streamEpoch = null, nudgedAt = 0, probeTimer = null;
+  const liveWaiters = new Set();
   const giveUpMs = opts.giveUpMs === undefined ? 30 * 60 * 1000 : opts.giveUpMs;
   // Delay before the next try after a "retry" / "need-snapshot" answer (no state since the last one).
   function missDelay() {
     misses++;
-    if (misses <= 6) return jitter(150, 400);
-    const cap = Date.now() - lastStateAt > 120000 ? 15000 : 5000;
+    const since = Date.now() - lastStateAt;
+    if (misses <= 6 || since < 60000) return jitter(150, 400);
+    // The server holds the game and only waits for its host ({ away: true }): poll every 1-2 s for up to
+    // 10 minutes, so the page is back as soon as the host is.
+    if (Date.now() - awayAt < 30000 && since < 10 * 60000) return jitter(1000, 2000);
+    const cap = since > 120000 ? 15000 : 5000;
     return Math.min(cap, 400 * Math.pow(2, misses - 6)) * jitter(0.75, 1.25);
+  }
+  function setLive(v) {
+    live = v;
+    if (!v) return;
+    for (const f of liveWaiters) f(true);
+    liveWaiters.clear();
   }
   function gaveUp() {
     if (!giveUpMs) return false;
@@ -232,8 +263,9 @@ export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
   }
   function again(ms, cur) {
     if (closed) return;
+    stopProbe();
     if (cur) cur.close();
-    if (es === cur) es = null;
+    if (es === cur) { es = null; setLive(false); }
     clearTimeout(timer);
     markDown();
     timer = setTimeout(() => connect(), ms);
@@ -242,12 +274,55 @@ export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
     closed = true;
     if (cur) cur.close();
     clearTimeout(timer); clearTimeout(warnTimer);
+    endWaits();
     onStatus('fatal', info || {});
+  }
+  function endWaits() {
+    live = false;
+    stopProbe();
+    for (const f of liveWaiters) f(false);
+    liveWaiters.clear();
+    const set = nudgers.get(code);
+    if (set) { set.delete(nudge); if (!set.size) nudgers.delete(code); }
+  }
+  // An action answer showed a higher epoch than this stream's states (blob mode): the stream is on an
+  // instance that lost the game and does not know it yet. Reconnect (the new URL carries the proven epoch,
+  // which also makes that instance step down).
+  function nudge(epoch) {
+    if (closed || !live || streamEpoch === null || !(epoch > streamEpoch) || Date.now() - nudgedAt < 3000) return;
+    nudgedAt = Date.now();
+    setTimeout(() => { if (!closed && live && streamEpoch !== null && epoch > streamEpoch) again(0, es); }, 400);
+  }
+  // Blob mode, "away" { away: true }: the instance this stream is on has had no proof from its host for a while.
+  // Usually the host is just away (asleep, offline), but it may be serving from another instance whose news never
+  // reach this one. Ask the game status every ~5 s (it reaches any instance): an answer with a higher epoch than
+  // this stream's means another instance serves the game, so reconnect (carrying that proven epoch). (A state does
+  // not stop the checks: presence changes still arrive while the host is away; { away: false } does.)
+  function stopProbe() { clearTimeout(probeTimer); probeTimer = null; }
+  function probe(cur) {
+    stopProbe();
+    probeTimer = setTimeout(async () => {
+      if (closed || es !== cur || !live) return;
+      try {
+        const gid = new URL(url, location.href).searchParams.get('gid');
+        const res = await fetch(withQuery('/api/sessions/' + encodeURIComponent(code), { gid, epoch: liveEpoch(code), esig: liveEsig(code) }));
+        const d = await res.json().catch(() => null);
+        if (es !== cur || !probeTimer) return;
+        if (d && typeof d.epoch === 'number' && streamEpoch !== null && d.epoch > streamEpoch && typeof d.esig === 'string') {
+          noteLiveEpoch(code, d.epoch, d.esig);
+          return again(0, cur);
+        }
+      } catch {}
+      if (es === cur && probeTimer) probe(cur);
+    }, jitter(4000, 6000));
   }
   function connect(first = false) {
     if (closed) return;
+    stopProbe();
     if (es) { try { es.close(); } catch {} es = null; } // never leave an older stream open behind this one
     if (first) onStatus('connecting');
+    setLive(false);
+    streamEpoch = null;
     const cur = new EventSource(withQuery(url, params()));
     es = cur;
     cur.addEventListener('open', () => { if (es === cur) delay = 1000; });
@@ -256,11 +331,18 @@ export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
       let v; try { v = JSON.parse(e.data); } catch { return; }
       syncClock(v.serverNow);
       noteLiveState(v);
+      if (typeof v.epoch === 'number') streamEpoch = Math.max(streamEpoch || 0, v.epoch);
       misses = 0; lastStateAt = Date.now();
       if (typeof v.phase === 'string') lastPhase = v.phase;
       markUp();
       if (!everState) { everState = true; onStatus('open'); }
+      setLive(true);
       onState(v);
+    });
+    cur.addEventListener('away', (e) => {
+      if (es !== cur || closed) return;
+      let d = {}; try { d = JSON.parse(e.data); } catch {}
+      if (d && d.away) probe(cur); else stopProbe();
     });
     for (const [name, fn] of Object.entries(opts.events || {})) {
       cur.addEventListener(name, (e) => {
@@ -274,9 +356,11 @@ export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
       byeAt = Date.now();
       again(0, cur);
     });
-    cur.addEventListener('retry', () => {
+    cur.addEventListener('retry', (e) => {
       if (es !== cur || closed) return;
       byeAt = Date.now();
+      let d = {}; try { d = JSON.parse(e.data); } catch {}
+      if (d && d.away) awayAt = Date.now();
       if (gaveUp()) return fatal(cur, { status: 410, reason: 'expired', error: 'This game has ended' });
       again(missDelay(), cur);
     });
@@ -285,6 +369,7 @@ export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
       byeAt = Date.now();
       cur.close();
       es = null;
+      setLive(false);
       markDown();
       let d = {}; try { d = JSON.parse(e.data); } catch {}
       const wait = missDelay();
@@ -305,12 +390,12 @@ export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
     });
     cur.onerror = () => {
       if (closed || es !== cur) return;
+      // Never let the browser reconnect by itself: it would reuse this stream's URL, whose epoch / rev /
+      // sepoch may be old by now (blob mode: an old copy could take over). Reconnect with fresh params.
       const silentRetry = quiet();
       markDown();
-      if (cur.readyState === 2) { // CLOSED: browser gave up, retry ourselves
-        again(silentRetry ? 250 : delay, cur);
-        if (!silentRetry) delay = Math.min(delay * 2, 10000);
-      }
+      again(silentRetry ? 250 : delay, cur);
+      if (!silentRetry) delay = Math.min(delay * 2, 10000);
     };
   }
   const onVisible = () => {
@@ -318,11 +403,29 @@ export function subscribe(url, onState, onStatus = () => {}, opts = {}) {
     if (document.visibilityState === 'visible' && !closed && (!es || es.readyState === 2)) { delay = 1000; again(0, es); }
   };
   document.addEventListener('visibilitychange', onVisible);
+  if (code) { if (!nudgers.has(code)) nudgers.set(code, new Set()); nudgers.get(code).add(nudge); }
   connect(true);
   return {
-    close() { closed = true; clearTimeout(timer); clearTimeout(warnTimer); if (es) es.close(); document.removeEventListener('visibilitychange', onVisible); },
+    close() { closed = true; clearTimeout(timer); clearTimeout(warnTimer); if (es) es.close(); endWaits(); document.removeEventListener('visibilitychange', onVisible); },
     reconnect() { if (!closed) again(0, es); },
+    /** true while the current stream has delivered a state (not reconnecting). */
+    live: () => live && !closed,
+    /** Resolves true as soon as the stream is live again, false after ms (or when it closes). */
+    whenLive(ms) {
+      if (live || closed) return Promise.resolve(live && !closed);
+      return new Promise((resolve) => {
+        const f = (v) => { clearTimeout(t); liveWaiters.delete(f); resolve(v); };
+        const t = setTimeout(() => f(false), ms);
+        liveWaiters.add(f);
+      });
+    },
   };
+}
+// code -> Set of subscribe() nudge functions (see nudge() above).
+const nudgers = new Map();
+function nudgeStreams(code, v) {
+  if (!v || typeof v.epoch !== 'number') return;
+  for (const f of nudgers.get(String(code)) || []) f(v.epoch);
 }
 
 /** Host event-stream URL. */
@@ -335,16 +438,30 @@ export function playerEventsUrl(code, playerId, token, gid) {
     + (gid ? '&gid=' + encodeURIComponent(gid) : '');
 }
 const epochFields = (code) => ({ epoch: liveEpoch(code) ?? undefined, esig: liveEsig(code) ?? undefined });
-/** POST a host action: hostAction(code, key, {type:'openCard', ...}) -> {ok, state, ...} */
-export async function hostAction(code, key, action) {
-  const r = await api('/api/sessions/' + encodeURIComponent(code) + '/host', { method: 'POST', body: Object.assign({}, action, { key }, epochFields(code)) });
-  if (r && r.state) noteLiveState(r.state);
+/**
+ * POST a host action: hostAction(code, key, {type:'openCard', ...}) -> {ok, state, ...}
+ * opts.aid() (blob mode) -> the attachment id whose state the host screen shows; read again for every try.
+ */
+export async function hostAction(code, key, action, opts = {}) {
+  const r = await api('/api/sessions/' + encodeURIComponent(code) + '/host', {
+    method: 'POST',
+    body: () => Object.assign({}, action, { key, aid: (opts.aid && opts.aid()) || undefined }, epochFields(code)),
+  });
+  if (r && r.state) { noteLiveState(r.state); nudgeStreams(code, r.state); }
   return r;
 }
-/** POST a player action: playerAction(code, {playerId, token, gid?}, {type:'buzz'}) */
+/**
+ * POST a player action: playerAction(code, {playerId, token, gid?}, {type:'buzz', cardId, buzzSeq})
+ * A buzz is retried fast (0-10 ms, then 30-80 ms) and for at most ~1.5 s: a press only counts on the question
+ * it was made for.
+ */
 export async function playerAction(code, creds, action) {
-  const r = await api('/api/sessions/' + encodeURIComponent(code) + '/player', { method: 'POST', body: Object.assign({}, action, { playerId: creds.playerId, token: creds.token, gid: creds.gid || undefined }, epochFields(code)) });
-  if (r && r.state) noteLiveState(r.state);
+  const buzz = action && action.type === 'buzz';
+  const r = await api('/api/sessions/' + encodeURIComponent(code) + '/player', {
+    method: 'POST', fastRetry: buzz, maxRetryMs: buzz ? 1500 : 0,
+    body: () => Object.assign({}, action, { playerId: creds.playerId, token: creds.token, gid: creds.gid || undefined }, epochFields(code)),
+  });
+  if (r && r.state) { noteLiveState(r.state); nudgeStreams(code, r.state); }
   return r;
 }
 

@@ -340,10 +340,15 @@ main.addEventListener('pointerdown', async (ev) => {
   b.classList.add('is-pressed');
   try { navigator.vibrate && navigator.vibrate(40); } catch {}
   try { sfx.buzz(); } catch {}
-  try { await playerAction(code, creds, { type: 'buzz' }); }
+  // Name the question this press is for: a press that arrives late never counts on another one.
+  const card = S && S.card;
+  const action = { type: 'buzz' };
+  if (card) { action.cardId = card.id; action.buzzSeq = card.buzzSeq; }
+  try { await playerAction(code, creds, action); } // { first: false, teamAnswering: true }: a teammate was first, fine
   catch (e) {
     if (e.status === 403) gone('unknown-player');
     else if (blip(e)) toast('Reconnecting to the game. Buzz again in a moment.', { kind: 'info', ms: 2200 });
+    else if (e.status === 409 && e.message === 'That question has closed') toast(e.message, { kind: 'info', ms: 2200 });
     else if (e.message) toast(e.message, { kind: 'error', ms: 2200 });
   }
   b.classList.remove('is-pressed');

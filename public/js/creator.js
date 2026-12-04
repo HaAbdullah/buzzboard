@@ -155,22 +155,30 @@ async function uploadChecked(file, group) {
 }
 
 // ------------------------------------------------------------------ saving
-const saver = { seq: 0, savedSeq: 0, inFlight: null, timer: 0, retryTimer: 0, failCount: 0, lastSavedAt: 0, fatal: false, lastError: '', dirtySince: 0, authLost: false };
+const saver = { seq: 0, savedSeq: 0, inFlight: null, timer: 0, retryTimer: 0, failCount: 0, lastSavedAt: 0, fatal: false, lastError: '', dirtySince: 0, authLost: false, stopped: false, keepaliveSeq: -1 };
 const isDirty = () => saver.seq > saver.savedSeq;
-// Autosave pacing from GET /api/info: wait this long after the last edit, but never longer than
-// saveMaxWaitMs after the first unsaved edit (0 = no cap). The Vercel Blob site saves less often
-// (5 s / 20 s) because every save is a storage write; elsewhere it stays 0.7 s.
-// Play / Preview / Print / Back / Ctrl+S and leaving the page always save at once.
-const pacing = { debounceMs: 700, maxWaitMs: 0, blob: false };
+// Blob mode: automatic retries after a failed save stop after this many tries (and at once when the storage
+// limit is reached); the edits stay in the page and "Save now" (or Play, Back, Ctrl+S...) tries again.
+const AUTO_RETRY_MAX = 3;
+// Autosave pacing from GET /api/info: wait saveDebounceMs after the last edit, but never longer than
+// saveMaxWaitMs after the first unsaved edit (0 = no cap), and never sooner than saveMinGapMs after the last
+// save. The Vercel Blob site saves much less often (20 s / 2 min / 60 s) because every save is a storage
+// write from a small monthly budget; elsewhere it stays 0.7 s.
+// Save now / Play / Preview / Print / Back / Ctrl+S and leaving the page always save at once.
+const pacing = { debounceMs: 700, maxWaitMs: 0, minGapMs: 0, blob: false };
 serverInfo().then((i) => {
   if (!i) return;
   if (Number(i.saveDebounceMs) > 0) pacing.debounceMs = Number(i.saveDebounceMs);
   if (Number(i.saveMaxWaitMs) >= 0) pacing.maxWaitMs = Number(i.saveMaxWaitMs) || 0;
+  if (Number(i.saveMinGapMs) >= 0) pacing.minGapMs = Number(i.saveMinGapMs) || 0;
   pacing.blob = i.mode === 'blob';
+  if (isDirty() && !saver.inFlight) scheduleSave(pacedDelay());
+  updateStatus();
 });
 function pacedDelay() {
   let d = pacing.debounceMs;
   if (pacing.maxWaitMs > 0 && saver.dirtySince) d = Math.min(d, Math.max(0, saver.dirtySince + pacing.maxWaitMs - Date.now()));
+  if (pacing.minGapMs > 0 && saver.lastSavedAt) d = Math.max(d, saver.lastSavedAt + pacing.minGapMs - Date.now());
   return d;
 }
 
@@ -181,7 +189,7 @@ function touch() {
   // A whole-round undo (paste) would overwrite this new edit, so that offer ends here.
   const ub = document.querySelector('.cr-undo[data-until-edit]');
   if (ub && ub._close) ub._close();
-  scheduleSave(pacedDelay());
+  if (!saver.stopped) scheduleSave(pacedDelay());
   updateStatus();
   refreshReadiness();
 }
@@ -192,11 +200,14 @@ function scheduleSave(delay) {
 function structureSig(g) {
   return JSON.stringify((g.rounds || []).map((r) => [r.id, r.categories.map((c) => [c.id, c.cards.map((k) => k.id)])])) + '|' + (g.final ? 1 : 0);
 }
-async function saveNow() {
+// manual = asked for by the user (Save now, Ctrl+S, Play, Back...): also tries after automatic retries stopped.
+async function saveNow(manual = false) {
   clearTimeout(saver.timer);
   if (saver.fatal || !game) return false;
+  if (saver.stopped && !manual) return false;
   while (saver.inFlight) { try { await saver.inFlight; } catch {} }
   if (!isDirty()) return true;
+  saver.stopped = false;
   clearTimeout(saver.retryTimer);
   const seqAtSend = saver.seq;
   saver.dirtySince = 0; // edits made from now on start a new wait
@@ -212,6 +223,7 @@ async function saveNow() {
     saver.lastSavedAt = Date.now();
     if (saver.failCount) toast('All changes saved', { kind: 'success' });
     saver.failCount = 0;
+    saver.stopped = false;
     saver.lastError = '';
     saver.authLost = false;
     if (res && Array.isArray(res.rounds)) {
@@ -235,6 +247,12 @@ async function saveNow() {
       // saving starts again when the window gets focus back after signing in.
       saver.failCount = 0;
       if (!saver.authLost) { saver.authLost = true; openSignedOutDialog(); }
+    } else if ((e.data && e.data.storage === 'limit') || (pacing.blob && saver.failCount >= AUTO_RETRY_MAX)) {
+      // Blob mode: monthly storage limit (retrying cannot help and costs requests), or several failures in a
+      // row (every try may cost storage operations): stop trying by ourselves. The edits stay here; "Save now"
+      // tries again. (Elsewhere retries go on, every 20 s at most, as before.)
+      saver.stopped = true;
+      toast(e.data && e.data.storage ? e.message : "Couldn't save your changes. Use Save now to try again.", { kind: 'error', ms: 8000 });
     } else {
       if (saver.failCount === 1) toast("Couldn't save your changes. Trying again...", { kind: 'error', ms: 4500 });
       const wait = Math.min(20000, 2000 * Math.pow(2, saver.failCount - 1));
@@ -251,17 +269,19 @@ async function saveNow() {
 async function flush() {
   if (!game) return true;
   if (!isDirty() && !saver.inFlight) return true;
-  let ok = await saveNow();
-  if (!ok && isDirty() && !saver.fatal && saver.failCount === 0) ok = await saveNow();
+  let ok = await saveNow(true);
+  if (!ok && isDirty() && !saver.fatal && saver.failCount === 0) ok = await saveNow(true);
   return ok && !isDirty();
 }
 function keepaliveSave() {
   if (!game || !isDirty() || saver.fatal) return true;
   if (saver.authLost) return false; // it would be refused: let the browser warn about leaving instead
+  if (saver.keepaliveSeq === saver.seq) return true; // already sent (beforeunload, then pagehide): one write
   try {
     const body = JSON.stringify(game);
     if (body.length > 60000) return false; // too big for a keepalive request
     fetch(GAME_URL, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
+    saver.keepaliveSeq = saver.seq;
     return true;
   } catch { return false; }
 }
@@ -272,9 +292,10 @@ function updateStatus() {
   if (!game) { text = ''; cls = ''; }
   else if (saver.fatal) { text = 'Not saved'; cls = 'is-bad'; }
   else if (saver.authLost) { text = 'Signed out: not saved'; cls = 'is-bad'; }
-  else if (saver.failCount) { text = "Couldn't save. Retrying..."; cls = 'is-bad'; }
   else if (saver.inFlight) { text = 'Saving...'; cls = 'is-warn'; }
-  else if (isDirty()) { text = pacing.blob ? 'Saving soon...' : 'Saving...'; cls = 'is-warn'; }
+  else if (saver.stopped && isDirty()) { text = 'Not saved'; cls = 'is-bad'; }
+  else if (saver.failCount) { text = "Couldn't save. Retrying..."; cls = 'is-bad'; }
+  else if (isDirty()) { text = pacing.blob ? 'Unsaved changes' : 'Saving...'; cls = 'is-warn'; }
   else if (saver.lastSavedAt) {
     const sec = (Date.now() - saver.lastSavedAt) / 1000;
     text = sec < 45 ? 'Saved just now' : sec < 3600 ? 'Saved ' + Math.round(sec / 60) + ' min ago' : 'All changes saved';
@@ -283,6 +304,12 @@ function updateStatus() {
   s.className = 'cr-save status-pill ' + cls;
   s.textContent = text;
   s.title = saver.lastError ? saver.lastError : '';
+  // "Save now": whenever something is not on the server yet (and a save is not already running). Only where
+  // saves wait long (blob mode) or stopped / failed: elsewhere the next save is under a second away, and a
+  // button blinking in and out on every keystroke would make the title field jump.
+  const b = $('#save-now-btn');
+  const useful = pacing.blob || saver.stopped || saver.failCount > 0;
+  if (b) b.classList.toggle('hidden', !game || saver.fatal || !!saver.inFlight || !isDirty() || !useful);
 }
 function openSignedOutDialog() {
   const body = el('div', null, el('p', { text: 'You were signed out, so your latest changes are not saved yet. Sign in again in a new tab, then come back here: saving carries on. Keep this tab open.' }));
@@ -2004,6 +2031,9 @@ async function init() {
   $('#preview-btn').addEventListener('click', openPreview);
   $('#play-btn').addEventListener('click', goPlay);
   $('#back-btn').addEventListener('click', goHome);
+  $('#save-now-btn').addEventListener('click', () => {
+    flush().then((ok) => { if (ok) toast('Saved', { kind: 'success', ms: 1400 }); updateStatus(); });
+  });
   renderAll(true);
   setInterval(updateStatus, 15000);
 }
@@ -2015,8 +2045,19 @@ document.addEventListener('focusout', () => { if (isDirty() && !saver.inFlight &
 // leaving the page and the timer still save.)
 window.addEventListener('blur', () => { if (isDirty() && !pacing.blob) saveNow(); });
 // Back from signing in (another tab): try the pending save again.
-window.addEventListener('focus', () => { if (saver.authLost && isDirty()) saveNow(); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && isDirty()) saveNow(); });
+window.addEventListener('focus', () => { if (saver.authLost && isDirty()) saveNow(true); });
+// Hiding the tab saves at once, except: the keepalive save already sent these edits (closing the tab fires
+// beforeunload first, then this: one write, not two), or, in blob mode, the last save was less than
+// saveMinGapMs ago (switching tabs to look something up must not cost a storage write each time; the paced
+// timer still saves, and leaving the page sends the keepalive save).
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden' || !isDirty() || saver.keepaliveSeq === saver.seq) return;
+  if (pacing.blob && pacing.minGapMs > 0 && saver.lastSavedAt && Date.now() - saver.lastSavedAt < pacing.minGapMs) {
+    if (!saver.inFlight && !saver.stopped) scheduleSave(pacedDelay());
+    return;
+  }
+  saveNow();
+});
 window.addEventListener('pagehide', () => { keepaliveSave(); });
 window.addEventListener('beforeunload', (e) => {
   if (!game || saver.fatal) return;

@@ -151,8 +151,10 @@ or `http://localhost:<port>` when there is no network.
 *(hosted)* `{ "hosted": true, "maxUploadBytes": 4194304, "port": null, "lanUrls": [], "preferredUrl": "https://<public host>" }`
 (origin from `X-Forwarded-Proto` + `X-Forwarded-Host`). Use `serverInfo()` / `maxUploadBytes()` from common.js.
 Every mode also sends `"mode": "local" | "blob" | "redis"` and the editor's autosave pacing
-`"saveDebounceMs"` (wait after the last edit) and `"saveMaxWaitMs"` (cap after the first unsaved edit, 0 = none):
-700 / 0, *(blob)* 5000 / 20000 (every save is a Blob write).
+`"saveDebounceMs"` (wait after the last edit), `"saveMaxWaitMs"` (cap after the first unsaved edit, 0 = none) and
+`"saveMinGapMs"` (no automatic save sooner than this after the last successful one, 0 = none):
+700 / 0 / 0, *(blob)* 20000 / 120000 / 60000 (every save is a Blob write from a 2,000-a-month budget). Saves the user
+asks for (Save now, Ctrl+S, Play, Preview, Print, Back, leaving the page) are never held back.
 
 ### Host passcode *(hosted)*
 On the hosted site these need the host cookie: every `/api/games*` call, `POST /api/uploads`, `POST /api/sessions`.
@@ -233,7 +235,8 @@ Store the result with `saveHostSession(gameId, { code, hostKey, mode })` so a ho
 ```json
 { "exists": true, "code": "4821", "title": "Party night", "theme": "winter", "phase": "lobby", "mode": "phones", "teamCount": 3 }
 ```
-or `200 { "exists": false }` when there is no such live session (note: 200, not 404).
+or `200 { "exists": false }` when there is no such live session (note: 200, not 404). *(blob)* An existing session's
+answer also has `"epoch"` and `"esig"` (section 5).
 
 Optional credential check: `GET /api/sessions/:code?playerId=<id>&token=<token>` adds
 `"player": { "valid": true, "name": "Owls" }` or `"player": { "valid": false }` (only when the session exists).
@@ -254,7 +257,8 @@ Server-Sent Events stream. Use `subscribe(url, onState, onStatus)` from common.j
 - `event: bye` - `data` = `{}`, then the stream ends. A planned end, not an error: reconnect **at once and silently**
   (`subscribe()` does). *(hosted)* every stream says `bye` after 240 s (Vercel stops functions at 300 s).
 - `: ping` comment every 15 s (keeps proxies and phones awake; ignore). The stream starts with a `: open` comment.
-- `retry: 2000` (*(hosted)* `retry: 1000`) is sent so browsers reconnect after network blips.
+- `retry: 2000` (*(hosted)* `retry: 1000`) is sent so browsers reconnect after network blips. (`subscribe()` does not
+  rely on it: after any stream error it closes the EventSource and reconnects itself, with fresh query parameters.)
 - Headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`.
 - A player is `connected: true` while at least one of its streams is open. *(hosted)* across instances this is
   tracked with a 40 s presence key, so another instance's view can lag by up to ~5 s.
@@ -284,7 +288,8 @@ Body: `{ "playerId": "t3", "token": "...", "type": "<action>", ...fields }` (sec
 Errors: 403 bad credentials, 404 no session, 400/409 from the rules.
 
 The `state` in the POST response is a convenience; the same state also arrives on the SSE stream.
-Buzz order is **server arrival order**.
+Buzz order is **server arrival order**. A buzz carries the card it was pressed for (section 7), and *(blob)* is retried
+fast (0-25 ms for the first 5 tries) for at most about 1.5 s, so a wrong route costs little and a late press is dropped.
 
 ### Blob mode: host authority *(blob)*
 
@@ -294,8 +299,9 @@ to any of them and recycle them at any time, so:
 - **Authority.** Only the instance that currently holds an open **host** event stream for a game ("attached") applies
   changes (host and player actions, joins, presence) and serves phone streams and `GET /api/sessions/:code`. Every
   other instance answers quickly with **`503 { "error": "Reconnecting…", "retry": true }`**, and event streams get one
-  `event: retry` (`data: {}`) and end. Send the same request again after 120-350 ms (`api()` does, up to 25 times);
-  reconnect a stream after 150-400 ms (`subscribe()` does). `GET .../avatars/:teamId` is served by any instance that
+  `event: retry` (`data: {}`, or `{ "away": true }` from an instance that holds the game while its host is not proven
+  there right now) and end. Send the same request again after 120-350 ms (`api()` does, up to 25 times; buzzes 0-10 ms
+  for the first 5 tries, then 30-80 ms, for at most 1.5 s); reconnect a stream after 150-400 ms (`subscribe()` does). `GET .../avatars/:teamId` is served by any instance that
   has the photo, else the same 503.
 - **rev / epoch.** `rev` counts changes, `epoch` counts host attachments. Both views carry `rev`, `epoch` and
   `esig` (the server's 22-character tag for that epoch of that game). Clients remember the highest `epoch` they have
@@ -314,14 +320,23 @@ to any of them and recycle them at any time, so:
   The host page then POSTs `/restore` and reconnects. On attach the host gets, in this order: `event: game`
   `{ "hash", "game" }` (only when `ghash` differs), one `event: avatar` per team photo
   `{ "teamId", "v", "dataUrl", "sig" }` (again for every new or changed photo later), then `state`.
-- **Host states carry the backup.** Every host view (stream and POST answers) has `snapshot`, `attachId`, `rev`,
-  `epoch`, `esig`. Players never get `snapshot`, `attachId`, team tokens or the host key.
+- **Host states carry the backup.** Every host view (stream and POST answers) has `snapshot`, `attachId`, `base`,
+  `rev`, `epoch`, `esig`. `base = { "epoch", "rev" }` is the copy this attachment was built from (before the attach
+  raised the epoch). Players never get `snapshot`, `attachId`, `base`, team tokens or the host key.
   `snapshot = { "v": 1, "code", "rev", "epoch", "esig", "at", "gameHash", "state", "sig" }`: `state` is the full internal
   session without the board and without photos (photos are `"stored"`/null): host key, team tokens, scores, used
   tiles, picker, card and final state; a running timer is `{ "running": true, "remainingMs", "endsAt": null }`.
   `at` is the server time it was made, `gameHash` = sha256 of the board's canonical JSON, `sig` = HMAC-SHA256 (key
   derived from the Blob token) of the canonical JSON (sorted keys) of everything else. Treat it as opaque: keep the
   newest by `(epoch, rev)`, store it, send it back unchanged.
+- **Order host states by `(epoch, rev)`, not `version`** (a restored copy counts versions anew). Never show a state
+  older than the one shown; one from a lower epoch, or from another `attachId` at the same epoch, means the stream
+  reached a stale copy: reconnect at once (`subscribe().reconnect()`), with fresh parameters.
+- **Stream URLs are rebuilt on every connect.** After any stream error the page closes its EventSource and reconnects
+  itself (never the browser's own reconnect, which reuses the old URL). As a second guard, an instance remembers the
+  newest `(epoch, rev)` the host has proven to hold (from `/ping` `sepoch` + `rev`, host stream params; a `/restore`
+  sets it to the snapshot sent) and answers `need-snapshot` instead of attaching while its own copy is older than that.
+  (A host stream without `rev`, i.e. a screen with no backup at all, may still attach to any copy.)
 - **`POST /api/sessions/:code/restore`** `{ "key", "epoch", "snapshot", "game", "avatars": [avatar events] }`
   (body up to 4.4 MB) -> `200 { "ok": true, "adopted": bool, "rev", "epoch", "esig" }`. The instance checks the signature,
   that `snapshot.state.hostKey` is `key` and that `game` matches `gameHash` (it may be left out when the instance
@@ -331,16 +346,57 @@ to any of them and recycle them at any time, so:
   or board missing (another instance may still have the board: not final), `410` snapshot older than 6 hours (the game
   has ended; drop the backup), `413` too big (send again without photos), `503 retry` when the same code holds a
   different game on that instance that had a host stream in the last 10 minutes (an older, abandoned one is replaced).
-- **`POST /api/sessions/:code/ping`** `{ "key", "epoch", "esig", "rev", "aid" }` every 3 s from the host page (any instance
-  may get it; do not retry) -> `200 { "ok": true, "known": bool, "attached": bool, "epoch", "rev" }` or
-  `{ "ok": true, "demoted": true }`. A higher `epoch` makes an attached instance step down; a lower one is just
+- **Host actions name their attachment.** The host page sends `"aid"` (the `attachId` of the state on screen) with
+  every host action, read again for every retry. An attached instance answers a host action whose `aid` is not its own
+  with `503 retry` (the screen moved on to another attachment: this one is stale, even at the same epoch); one with its
+  own `aid` and the right key renews its lease like a ping. While the host stream is reconnecting (no state from the
+  current stream yet) the page holds actions back (up to 8 s, then "Reconnecting to the game. Try again in a
+  moment."), so a click does not land on the instance the screen is leaving.
+- **Rebase.** A click already on its way can still reach the old instance and be acknowledged there (`(e1, r6)`) while
+  the screen re-attaches elsewhere from `(e1, r5)` (new epoch `e2`). The page keeps the newest snapshot per epoch; when
+  a host state's `base` has the same epoch as a snapshot it holds with a higher `rev`, it sends that snapshot once per
+  attachment: `POST /restore { "key", "epoch", "snapshot", "rebase": { "aid" } }`. Only the instance attached with
+  that `aid` takes it (anywhere else: `503 retry`, so `api()` asks again): it replaces its state with the snapshot
+  (phones connected there stay connected), sets `base` to the snapshot's `(epoch, rev)`, counts one more `rev` and
+  sends it to every screen: `200 { "ok": true, "adopted": true, "rebased": true, "rev", "epoch", "esig" }` (or
+  `adopted: false` when there is nothing newer). Changes the new attachment applied in between (a few hundred ms at
+  most) give way to the acknowledged host change.
+- **`POST /api/sessions/:code/ping`** `{ "key", "epoch", "esig", "sepoch", "rev", "aid" }` (`sepoch`/`rev` = the held
+  snapshot's epoch and rev) every 3 s from the host page (any instance may get it; do not retry) ->
+  `200 { "ok": true, "known": bool, "attached": bool, "epoch", "rev" }` or `{ "ok": true, "demoted": true }`. A higher
+  `epoch` makes an attached instance step down (its host and phone streams get `bye` at once); a lower one is just
   answered; the same epoch with a different `aid` (the `attachId` of the host's latest state) makes an instance that
-  attached more than 5 s ago step down. `403` bad key.
-- **Phones away from the authority.** When an instance has had no host stream for 5 s it ends its phone streams
-  with `bye`, so the phones find the instance that has the game. It keeps its copy (the host can come back to it at
-  once) and forgets it after 6 hours without use.
-- **Back-off.** `retry` and `need-snapshot` are answered quickly, so clients back off while no `state` arrives:
-  150-400 ms for the first 6, then doubling up to 5 s, and up to 15 s after 2 minutes without a state. A phone stops
+  attached more than 5 s ago step down. A ping with the instance's own `epoch` and `aid` renews its lease (below).
+  `403` bad key. **Bursts:** whenever the host's known epoch goes up (it attached somewhere new), and on a `prove`
+  event, the page sends 4 pings at once, in the same tick (separate requests reach different instances; timers are
+  throttled in background tabs, event handlers are not), then pings every second for 15 s. An old authority whose host stream died without it noticing is fenced within about a second that way.
+- **Lease.** An attached instance needs proof that the host is with it: a ping with its own `epoch` and `aid`, a host
+  action with the key and its `aid`, a rebase, or a new attach. From 15 s without proof it sends its host streams
+  `event: prove` (`data: { "aid", "epoch" }`, every 2 s; the page answers with a ping burst), so a host that is
+  there but slow to ping (background tab: timers once a minute) keeps the lease. After 30 s without proof (10 ping
+  intervals) the lease is out: changes and new phone streams get `503 retry` / `event: retry` `{ "away": true }` until
+  the host proves itself again, but the phone streams already open stay open (heartbeats go on): a host laptop that
+  sleeps for two minutes must not send every phone away, and the phones see the next change the moment the host is
+  back. The open phone streams get `event: away` `{ "away": true }` when the lease goes out and `{ "away": false }` when
+  the host proves itself again; in between the phone page asks `GET /api/sessions/:code?gid=&epoch=&esig=` every
+  ~5 s, and when an answer names a higher `epoch` than its stream's (another instance serves the game: the host's
+  pings never reach this one) it reconnects with that proven epoch. After 2 more minutes without proof the instance
+  gives the game up here (every stream gets `bye`; it keeps its copy). This bounds a split brain where all routing
+  avoids the old instance.
+- **Timers on demand.** Besides the 250 ms loop, an attached instance applies a due timer expiry before every change,
+  stream attach, status check and ping, so a buzz after `endsAt` always gets `409`.
+- **Phones away from the authority.** When the last host stream on an instance ends (dropped, or its planned 240 s
+  end) the instance stops being the authority at once and ends its phone streams with `bye` 1.5 s later, unless the
+  host stream is back on it by then (a reload or planned reconnect usually is, within a second), so the phones find
+  the instance the host reattaches to. A step-down (higher proven epoch, newer snapshot elsewhere) sends them away at
+  once. An action answer with a higher `epoch` than the page's stream makes `subscribe()` reconnect that stream (it
+  is on an instance that lost the game; the new URL's proven epoch also makes that instance step down).
+  It keeps its copy (the host can come back to it at once) and forgets it after 6 hours without use.
+- **Back-off.** `retry` and `need-snapshot` are answered quickly. While a `state` arrived in the last 60 s a client
+  tries again after 150-400 ms every time (a miss is usually just a request routed to another instance); only after
+  that does it back off: doubling up to 5 s, and up to 15 s after 2 minutes without a state, except that a `retry`
+  `{ "away": true }` in the last 30 s keeps the wait at 1-2 s for up to 10 minutes without a state (the host is just
+  away; the page is back within a second or two of it). A phone stops
   (`fatal`, reason `expired`) after 30 minutes of only `retry` answers, or 3 minutes once the game showed its results.
   The host screen never stops on its own. After a successful `/restore` the host reconnects within 200 ms.
 - **Host page refresh.** The host page keeps `{ snap, aid }`, the board and the photos in localStorage
@@ -408,7 +464,7 @@ Scores are clamped to +/-10,000,000. Scores may go negative.
 
 | type | fields | allowed when | effect / errors |
 | --- | --- | --- | --- |
-| `buzz` | - | phones mode, phase `card`, regular card, stage `question`, team not locked out | stage -> `answering`, `activeTeamId` = team, timer pauses. Response `{ ok, first: true }`. Errors (409): `"Too late - another team buzzed first"`, `"You already answered this one"`, `"Buzzing is closed"`, `"No question is open"`, `"This is a daily double - no buzzing"`, `"Buzzers are off in this game"` |
+| `buzz` | `cardId`, `buzzSeq` (from the `card` on screen when pressed; send both) | phones mode, phase `card`, regular card, stage `question`, team not locked out | stage -> `answering`, `activeTeamId` = team, timer pauses. Response `{ ok, first: true }`. Your own team is already answering (a teammate's phone was first): `200 { ok, first: false, teamAnswering: true, noop: true }`, nothing changes - not an error. Errors (409): `"That question has closed"` (`cardId` is not the open card, or `buzzSeq` is not the card's current one: the press was for an earlier question or an earlier round of buzzing; a missing field counts as a match), `"Too late - another team buzzed first"`, `"You already answered this one"`, `"Buzzing is closed"`, `"No question is open"`, `"This is a daily double - no buzzing"`, `"Buzzers are off in this game"` |
 | `wager` | `amount` (integer or numeric string) | daily double stage `wager` and you are `ddTeamId` | bounds `5 .. max(your score, highest tile value in that round)` -> 400 otherwise. May be changed until the host shows the question |
 | `wager` | `amount` | phase `final`, final stage `wager`, you are a participant | bounds `0 .. max(your score, 0)`; may be changed until the stage moves on |
 | `finalAnswer` | `text` (string, trimmed, max 200 chars) | final stage `question`, participant, time left | stores/overwrites your answer (optional for players) |
@@ -495,7 +551,9 @@ Render avatars with `teamAvatarHtml(team, size)` (photo or generated face).
   "answerImage": null,          // same rule as answer
   "correctChoice": null,        // choice cards: H always; P only when revealed. null for regular cards
   "peek": false,                // H: "View answer" toggle. Always false for players
-  "openedAt": 1764669600000     // use to restart the typewriter effect when a new card opens
+  "openedAt": 1764669600000,    // use to restart the typewriter effect when a new card opens
+  "buzzSeq": 1                  // goes up every time buzzing (re)opens on this card (wrong answer, cleared buzz,
+                                // +time after time-up); send it with a buzz, with the card id
 }
 ```
 
@@ -597,7 +655,7 @@ by sending `skipIntro` after its animation.
 | 415 | upload type not allowed |
 | 429 | *(hosted)* too many passcode attempts (10 per 10 minutes) |
 | 500 | unexpected server error (`"Something went wrong on the server"`) |
-| 503 | *(redis)* database unreachable, or the game was busy for 3 s (try again). *(blob)* `{ error: "Reconnecting…", retry: true }`: this server instance does not hold the live game right now - send the request again (`api()` does); also storage busy after a write conflict |
+| 503 | *(redis)* database unreachable, or the game was busy for 3 s (try again). *(blob)* `{ error: "Reconnecting…", retry: true }`: this server instance does not hold the live game right now - send the request again (`api()` does); also storage busy after a write conflict. *(blob)* `{ error, storage: "limit" }` = the Blob store refuses work (monthly limit reached / store suspended: "Storage limit reached for this month..."), `{ error, storage: "busy" }` = Blob rate limit; do not retry in a loop (the editor stops automatic retries) |
 
 Body is always `{ "error": "Friendly sentence-case message" }` - safe to show in a `toast(err.message, {kind:'error'})`.
 `api()` throws `ApiError` with `.status` and `.message`.
@@ -620,12 +678,16 @@ Body is always `{ "error": "Friendly sentence-case message" }` - safe to show in
 "Continue as <name>" -> `/play/<code>` and "Join as a new team"; otherwise `clearPlayer(code)` and join normally.
 `POST /join` -> `savePlayer(code, ...)` -> `location = '/play/' + code`.
 
-**Play page** (`/play/<code>`) - `creds = loadPlayer(code)` (none -> `/join?code=<code>`).
+**Play page** (`/play/<code>`) - `creds = loadPlayer(code)` (none -> `/join?code=<code>`). A buzz sends the
+`card.id` and `card.buzzSeq` of the state on screen; `teamAnswering` answers are not errors.
 `subscribe(playerEventsUrl(code, creds.playerId, creds.token, creds.gid), render, onStatus)`; on `fatal`:
 `clearPlayer(code)` and show a friendly message (by `reason`) with a "Join again" link (`/join?code=<code>` when the game is still running). Buzz button -> `playerAction(code, creds, {type:'buzz'})`.
 Use `me.canBuzz / isActive / lockedOut / canWager / final.canAnswer` to choose the screen. Vibrate on buzz win if available.
 
-**Creator** - load with `GET`, edit locally, autosave with debounced `PUT` (replace local copy with the response).
+**Creator** - load with `GET`, edit locally, autosave with debounced `PUT` paced by `saveDebounceMs` / `saveMaxWaitMs` /
+`saveMinGapMs` from `/api/info` (replace local copy with the response). Show "Unsaved changes" while a save waits and
+offer "Save now". *(blob)* After 3 failed automatic saves in a row (or at once on `503 { storage: "limit" }`) stop retrying
+by yourself; the edits stay in the page and the next save the user asks for tries again.
 Media: `uploadFile(file)` then set `card.media = { kind, url }`. Use `TIME_LIMITS` for the time select.
 
 **Print** - `GET /api/games/:id`, render rounds/categories/cards with answers. base.css has `@media print` resets.
@@ -647,16 +709,16 @@ import {
 
 | export | signature / returns | notes |
 | --- | --- | --- |
-| `api(path, {method, body, authRedirect = true, retry = true})` | `Promise<json>` | JSON in/out; throws `ApiError(status, message, data)`; status 0 = network error. On `401 {auth:true}` goes to `/login?next=...` (unless `authRedirect: false`). For `/api/sessions/...` a `503 {retry:true}` is sent again after 120-350 ms, up to 25 tries (*(blob)*; never happens elsewhere) |
+| `api(path, {method, body, authRedirect = true, retry = true, fastRetry = false, maxRetryMs = 0})` | `Promise<json>` | JSON in/out; throws `ApiError(status, message, data)`; status 0 = network error. On `401 {auth:true}` goes to `/login?next=...` (unless `authRedirect: false`). For `/api/sessions/...` a `503 {retry:true}` is sent again after 120-350 ms, up to 25 tries (*(blob)*; never happens elsewhere). `fastRetry`: the first 5 waits are 0-25 ms; `maxRetryMs`: no retry once that long has passed since the first try (`playerAction` uses both for buzzes: 1500 ms) |
 | `uploadFile(file)` | `Promise<"/uploads/...">` | raw upload with the file's MIME type; checks `maxUploadBytes()` client-side first (25 MB, hosted 4 MB) |
 | `serverInfo()` | `Promise<info \| null>` | `GET /api/info`, once per page |
 | `maxUploadBytes()` / `uploadLimitText()` | number / `"4 MB"` | from the last `serverInfo()` (default 25 MB) |
 | `authStatus()` | `Promise<{hosted, claimed, authed}>` | `GET /api/auth`; never redirects |
 | `loginUrl(next?)` | string | `/login?next=<current page>` |
-| `subscribe(url, onState, onStatus, opts?)` | `{ close(), reconnect() }` | onStatus(`'connecting'` (first connect) / `'open'` (a state arrived after a gap) / `'reconnecting'` (only after 3 s without a state) / `'fatal'`, info). Auto-reconnects (backoff to 10 s, and on tab becoming visible). Silent reconnects: `bye` at once, `retry` with back-off (150-400 ms for the first 6, then up to 5 s, 15 s after 2 min without a state), `need-snapshot` after `await opts.onNeedSnapshot(data)` (`true` = restored, reconnect within 200 ms; `'again'` = reconnect with back-off; `false` = nothing to restore -> `fatal` with `reason: 'no-snapshot'`, status 410). `opts.giveUpMs` (default 30 min, 3 min after a `results` state; 0 = never): only `retry` for that long -> `fatal` `expired`. `opts.params()` = query parameters added on every (re)connect (default: `epoch` + `esig` = highest seen for that code, *(blob)* only). `opts.events = { name: fn(data) }` for other events (`game`, `avatar`). Stops after `fatal`. Calls `syncClock` and `noteLiveState` |
+| `subscribe(url, onState, onStatus, opts?)` | `{ close(), reconnect(), live(), whenLive(ms) }` | onStatus(`'connecting'` (first connect) / `'open'` (a state arrived after a gap) / `'reconnecting'` (only after 3 s without a state) / `'fatal'`, info). Auto-reconnects (backoff to 10 s, and on tab becoming visible); after any stream error it closes the EventSource and reconnects itself, so `opts.params()` is always read again (the browser's own reconnect would reuse the old URL). Silent reconnects: `bye` at once, `retry` with back-off (150-400 ms while a state arrived in the last 60 s or for the first 6, then up to 5 s, 15 s after 2 min without a state; 1-2 s for up to 10 min while `retry` says `away`), `need-snapshot` after `await opts.onNeedSnapshot(data)` (`true` = restored, reconnect within 200 ms; `'again'` = reconnect with back-off; `false` = nothing to restore -> `fatal` with `reason: 'no-snapshot'`, status 410). `opts.giveUpMs` (default 30 min, 3 min after a `results` state; 0 = never): only `retry` for that long -> `fatal` `expired`. `opts.params()` = query parameters added on every (re)connect (default: `epoch` + `esig` = highest seen for that code, *(blob)* only). `opts.events = { name: fn(data) }` for other events (`game`, `avatar`, `prove`). Stops after `fatal`. Calls `syncClock` and `noteLiveState`. `live()` = the current stream has delivered a state; `whenLive(ms)` resolves `true` once it has (`false` after `ms`). An action answer (`hostAction` / `playerAction`) with a higher epoch than the stream's states reconnects the stream *(blob)* |
 | `hostEventsUrl(code, key)` / `playerEventsUrl(code, playerId, token, gid?)` | string | SSE URLs (`gid` *(blob)*, from the `/join` answer) |
 | `hostAction(code, key, action)` | `Promise<{ok, state, ...}>` | adds `epoch`, `esig` *(blob)* |
-| `playerAction(code, {playerId, token, gid?}, action)` | `Promise<{ok, state, ...}>` | adds `epoch`, `esig`, `gid` *(blob)* |
+| `playerAction(code, {playerId, token, gid?}, action)` | `Promise<{ok, state, ...}>` | adds `epoch`, `esig`, `gid` *(blob)*. For `buzz` send `cardId` + `buzzSeq`; retried fast, for at most 1.5 s |
 | `liveEpoch(code)` / `liveEsig(code)` / `noteLiveState(view)` / `noteLiveEpoch(code, n, esig)` | number / string or null | highest epoch seen per game code and its tag (null outside blob mode) |
 | `serverTime()` | ms | `Date.now()` corrected by the last `serverNow` |
 | `timerRemainingMs(timer)` | ms or null | null = unlimited |
@@ -737,6 +799,31 @@ The full class list with one-line descriptions is the comment at the top of `pub
 ```
 
 ## 14. Changelog
+
+**Blob mode hardening**
+- The Vercel entry (`api/index.js`) starts the live loops (250 ms timer tick, 15 s heartbeat); blob mode also applies a
+  due timer before every change, attach, status check and ping. A buzz after a question's time ran out gets `409`.
+- `subscribe()` reconnects by itself after any stream error, with fresh parameters (no stale `epoch`/`rev`/`sepoch`).
+  Retries stay at 150-400 ms while a state arrived in the last 60 s. The host page orders states by `(epoch, rev)`
+  and reconnects when a stream serves an older copy.
+- *(blob)* An instance never attaches a host stream while its copy is older than a snapshot the host proved to hold
+  (`/ping` gains `sepoch`). New lease: no ping with the instance's own `aid` for 30 s -> `retry` until proven again,
+  new host-stream event `prove`. The host page bursts pings when its epoch goes up or on `prove`.
+- *(blob)* When the last host stream on an instance ends, its phones get `bye` at once (not after 5 s).
+- *(blob, round 2)* `GET /api/sessions/:code` answers also carry `epoch` and `esig`; new phone stream event `away`.
+- *(blob, round 2)* Phones get that `bye` 1.5 s after the host stream ended, and only if it is not back by then. A
+  lease-out keeps the open phone streams and answers new ones `retry { away: true }` (pages then poll every 1-2 s);
+  the instance gives the game up 2 minutes later. `prove` is sent from half the lease on; host actions carry `aid`
+  (proof for the lease; another attachment's `aid` -> `503 retry`) and wait while the host stream reconnects. Host
+  states gain `base`; `/restore` gains `rebase: { aid }`. Ping bursts go out in one tick. Buzz retries: 0-10 ms, then
+  30-80 ms, for up to 1.5 s. An action answer with a newer epoch reconnects the page's stream.
+- Buzz: `cardId` + `buzzSeq` (new card view field) -> `409 "That question has closed"` on mismatch; a teammate's
+  buzz while the own team answers -> `200 { first: false, teamAnswering: true }`. Buzz POSTs retry fast (0-25 ms x 5)
+  and for at most 1.5 s (`api()` options `fastRetry`, `maxRetryMs`).
+- *(blob)* Editor pacing 20 s debounce / 2 min cap / 60 s minimum gap (`saveMinGapMs` in `/api/info`), "Unsaved
+  changes" + "Save now"; automatic retries stop after 3 failures or a storage-limit answer. Blob quota / suspension /
+  rate-limit errors answer `503 { error, storage: "limit" | "busy" }`. Passcode checks reuse the data.json read of the
+  same request (no extra Blob read per save).
 
 **Blob mode (Vercel Blob + host-authority live games)**
 - New third mode, *(blob)*: on when `BLOB_READ_WRITE_TOKEN` is set and no Redis credentials are (Redis wins).

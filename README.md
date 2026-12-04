@@ -89,10 +89,10 @@ What that means in practice:
 - **Keep the host screen open while you play.** If the host closes the laptop or the tab, phones show
   "Reconnecting…" (no actions are accepted without a host screen). Open the host page again (same browser) and press
   **Resume game in progress**: the game comes back from that browser's copy, even if the server forgot it meanwhile.
-  A running question timer continues from where it was (the time spent away still counts). While no host screen is
-  there, phones check less and less often (up to every 15 seconds), so they may take a few seconds to catch up when
-  the host comes back; a phone left open for 30 minutes without a host (3 minutes after the results) stops and says
-  the game has ended. The browser's copy is kept for 6 hours, like the server's.
+  A running question timer continues from where it was (the time spent away still counts). Phones keep checking
+  every few hundred milliseconds for a minute; after that, while no host screen is there, less and less often (up to
+  every 15 seconds), so they may take a few seconds to catch up when the host comes back; a phone left open for
+  30 minutes without a host (3 minutes after the results) stops and says the game has ended. The browser's copy is kept for 6 hours, like the server's.
 - **Use one host screen per game.** Two host tabs on different instances take the game from each other.
 - Clearing the browser's site data or switching to another computer while the game is not on any server ends the
   game: after about 15 seconds of looking for it the host page says "This game has ended on the server" and offers
@@ -107,19 +107,37 @@ What that means in practice:
 - **Blob writes are the budget.** Hobby includes 2,000 "advanced" operations (writes) and 10,000 "simple" operations
   (reads) a month. Live games use **none**. Every editor save is one write plus one read, every upload one write;
   loading the game list or a game is one read; the first time an upload is shown it is one read (then Vercel's edge
-  cache serves it). The editor therefore saves 5 seconds after you stop typing (at the latest 20 seconds after the
-  first unsaved change), and always at once when you press Play, Preview, Print or Back, or leave the page. That is
-  roughly **2,000 saves a month** - a few long editing sessions a week. The editor shows "Saving soon..."
-  while a save is waiting.
+  cache serves it). The editor therefore saves 20 seconds after you stop typing (at the latest 2 minutes after the
+  first unsaved change), and never sooner than 60 seconds after its previous save, so 30 minutes of editing cost at
+  most about 30 writes. It always saves at once when you press **Save now** (or Ctrl+S), Play, Preview, Print or Back,
+  or leave the page. The editor shows "Unsaved changes" while a save is waiting. Checking the passcode cookie reuses
+  the read of `bb/data.json` that the save does anyway.
+- **When the monthly Blob limit is reached** Vercel blocks the store. The site then answers "Storage limit reached for
+  this month" (editing, uploads and signing in stop until the limit resets; games already running keep working), and
+  the editor stops retrying on its own: your changes stay in the open page, and Save now tries again. After three
+  failed saves in a row for any other reason it stops retrying as well (on the hosted Blob site). Browsing the store in the Vercel dashboard also
+  counts as operations.
 - `bb/data.json` holds every game, so each read downloads all of them; fine for dozens of games.
 - Upload addresses carry a short signature, so requests for made-up file names are turned away without a Blob read
   (anyone could otherwise use up the monthly read budget).
-- Switching to another window does not save in Blob mode (hiding the tab, leaving the page and the timer do). If you
+- Switching to another window does not save in Blob mode, and neither does switching tabs within 60 seconds of the
+  last save (the timer still saves; leaving the page sends one last save, once). The Save now button is shown only
+  on the Blob site (or after a failed save), where saves wait that long. If you
   get signed out while editing, the editor keeps your changes and asks you to sign in again in a new tab; saving
   carries on when you come back.
 - Live updates use Server-Sent Events. Each stream ends itself after 4 minutes (before Vercel's 5 minute limit) and the
   browser reconnects at once, without any visible "reconnecting". The host page also sends a tiny "ping" every 3
-  seconds so a stale instance hears about a newer one quickly.
+  seconds (and a quick burst of them whenever it moves to another instance) so a stale instance hears about a newer
+  one within about a second. An instance that hears nothing from the host for 30 seconds stops changing the game
+  until the host shows up again, so two instances can never both run the game for long. The phones stay connected
+  meanwhile (a host laptop that sleeps for a couple of minutes does not send them away) and carry on the moment the
+  host is back. A host click made while the host screen reconnects waits for it (up to 8 seconds), and a click the
+  old instance already confirmed is handed to the new one, so a confirmed score change is never rolled back.
+- Question timers are run by the server (a 250 ms loop, plus a check before every action), so a buzz that arrives
+  after the clock ran out is refused. A buzz also names the question it was pressed for: a press that arrives late
+  (a slow network, a retry) never counts on the next question. A press that cannot reach the game within about
+  1.5 seconds is dropped ("Buzz again in a moment"). A second phone of the team that is already answering just gets
+  no error.
 - Game codes are only unique within one instance; with two instances a clash is possible but very unlikely.
   The two games then keep out of each other's way (phones carry a game id, and a restore never replaces another game
   that had a host screen in the last 10 minutes).

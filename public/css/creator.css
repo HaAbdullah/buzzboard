@@ -30,6 +30,7 @@ body.cr-modal-open { overflow: hidden; }
 .cr-title-input::placeholder { color: var(--on-stage-soft); }
 .cr-save { flex: none; white-space: nowrap; min-height: 24px; }
 .cr-save:empty { visibility: hidden; }
+.cr-save-now { flex: none; }
 .cr-top-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
 .cr-play { min-width: 116px; }
 .cr-play svg { width: 22px; height: 22px; }

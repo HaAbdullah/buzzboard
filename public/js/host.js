@@ -68,13 +68,17 @@ function freshUi() {
 // is its durable backup: every host state carries a signed snapshot, the board arrives once per connection
 // ("game" event) and team photos as "avatar" events. All of it is kept here and in localStorage, and sent
 // back (POST /restore) whenever a server instance asks for it ("need-snapshot"). The 3 s ping tells
-// stale server instances that another one took over. Local and Redis mode never send snapshots, so none
-// of this runs there.
+// stale server instances that another one took over (and renews the authority's lease); when this screen's
+// epoch goes up (it attached somewhere new), or the authority asks for proof ("prove"), a burst of pings goes
+// out at once, so an instance that still thinks it holds the game steps down within about a second.
+// Host actions carry the attachment id (aid) of the state on screen and wait while the stream reconnects,
+// and a change acknowledged by an older attachment is handed to the new one (checkRebase()).
+// Local and Redis mode never send snapshots, so none of this runs there.
 const BACKUP_KEY = (code) => 'buzzboard.snap.' + code;
 const BACKUP_GAME_KEY = (code) => 'buzzboard.snapgame.' + code;
 const BACKUP_AV_KEY = (code) => 'buzzboard.snapav.' + code;
 let backup = emptyBackup(null);
-function emptyBackup(code) { return { code, snap: null, aid: null, game: null, ghash: null, avatars: {} }; }
+function emptyBackup(code) { return { code, snap: null, aid: null, game: null, ghash: null, avatars: {}, tops: new Map() }; }
 function lsJson(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }
 function lsPut(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }
 function lsDel(k) { try { localStorage.removeItem(k); } catch {} }
@@ -104,7 +108,7 @@ function sweepBackups() {
 function loadBackup(code) {
   const b = emptyBackup(code);
   const top = lsJson(BACKUP_KEY(code));
-  if (top && top.snap && top.snap.code === code && backupFresh(top.snap)) { b.snap = top.snap; b.aid = top.aid || null; }
+  if (top && top.snap && top.snap.code === code && backupFresh(top.snap)) { b.snap = top.snap; b.aid = top.aid || null; b.tops.set(b.snap.epoch, b.snap); }
   const g = lsJson(BACKUP_GAME_KEY(code));
   if (g && g.hash && g.game) { b.game = g.game; b.ghash = g.hash; }
   const av = lsJson(BACKUP_AV_KEY(code));
@@ -119,6 +123,13 @@ function clearBackup(code) {
 function noteSnapshot(code, snap, aid) {
   if (!snap || typeof snap !== 'object' || snap.code !== code) return;
   if (backup.code !== code) backup = loadBackup(code);
+  // The newest snapshot per epoch (memory only, last few epochs): an acknowledged change from an older
+  // attachment can arrive after the screen already re-attached elsewhere (see checkRebase()).
+  const top = backup.tops.get(snap.epoch);
+  if (!top || snap.rev > top.rev) {
+    backup.tops.set(snap.epoch, snap);
+    for (const e of [...backup.tops.keys()].sort((a, b) => a - b).slice(0, -4)) backup.tops.delete(e);
+  }
   if (!newerER(snap, backup.snap)) return;
   backup.snap = snap;
   if (aid) backup.aid = aid;
@@ -182,17 +193,54 @@ async function restoreGame(sess) {
   if (r && typeof r.epoch === 'number') noteLiveEpoch(code, r.epoch, r.esig);
   return true;
 }
-let pingTimer = null;
+// The attachment this screen's stream is on: { aid, base: { epoch, rev } it was built from, rebased }.
+let attachSeen = null;
+function noteAttach(v) {
+  if (!v.attachId || !v.base) return;
+  if (!attachSeen || attachSeen.aid !== v.attachId) attachSeen = { aid: v.attachId, base: v.base, rebased: false };
+  else attachSeen.base = v.base;
+}
+// A change acknowledged by the old attachment can be newer than what the current one was built from (the
+// click reached the old instance while this screen re-attached elsewhere). Then send that snapshot to the
+// current attachment, which takes it over, so the acknowledged change is not lost. Once per attachment.
+function checkRebase(sess) {
+  const a = attachSeen;
+  if (!a || a.rebased || backup.code !== sess.code) return;
+  const mine = backup.tops.get(a.base.epoch);
+  if (!mine || !(mine.rev > a.base.rev)) return;
+  a.rebased = true;
+  const code = sess.code;
+  api('/api/sessions/' + encodeURIComponent(code) + '/restore', {
+    method: 'POST',
+    body: { key: sess.hostKey, epoch: liveEpoch(code) ?? undefined, snapshot: mine, game: undefined, rebase: { aid: a.aid } },
+  }).then((r) => { if (r && typeof r.epoch === 'number') noteLiveEpoch(code, r.epoch, r.esig); }, () => {});
+}
+let pingTimer = null, pingLastAt = 0, pingFastUntil = 0, pingedEpoch = 0;
+function sendPing() {
+  if (!session || backup.code !== session.code || !backup.snap) return;
+  const code = session.code;
+  pingLastAt = Date.now();
+  fetch('/api/sessions/' + encodeURIComponent(code) + '/ping', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: session.hostKey, epoch: liveEpoch(code) ?? backup.snap.epoch, esig: liveEsig(code) ?? undefined, sepoch: backup.snap.epoch, rev: backup.snap.rev, aid: backup.aid }),
+  }).catch(() => {});
+}
+// Several separate requests at once: they spread over the server instances, so an old authority hears
+// about the new epoch (or the current one gets its proof) quickly. All in this same tick (timers are
+// throttled in a background tab, events are not). Then ping every second for 15 s.
+function pingBurst(n = 4) {
+  for (let i = 0; i < n; i++) sendPing();
+  pingFastUntil = Date.now() + 15000;
+}
+function pingIfEpochRose() {
+  const e = session ? liveEpoch(session.code) : null;
+  if (typeof e === 'number' && e > pingedEpoch) { pingedEpoch = e; pingBurst(); }
+}
 function startPing() {
   if (pingTimer) return;
   pingTimer = setInterval(() => {
-    if (!session || backup.code !== session.code || !backup.snap) return;
-    const code = session.code;
-    fetch('/api/sessions/' + encodeURIComponent(code) + '/ping', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key: session.hostKey, epoch: liveEpoch(code) ?? backup.snap.epoch, esig: liveEsig(code) ?? undefined, rev: backup.snap.rev, aid: backup.aid }),
-    }).catch(() => {});
-  }, 3000);
+    if (Date.now() < pingFastUntil || Date.now() - pingLastAt >= 2900) sendPing();
+  }, 1000);
 }
 // POST /api/sessions answer: blob mode includes the first snapshot and the board.
 function startBackup(r) {
@@ -234,8 +282,18 @@ async function act(type, fields = {}, { quiet = false, lock = true } = {}) {
   if (lock && ui.inflight.has(lockKey)) return null;
   ui.inflight.add(lockKey);
   try {
-    const r = await hostAction(session.code, session.hostKey, Object.assign({ type }, fields));
-    if (r && r.state) handleState(r.state);
+    // Blob mode: while the stream reconnects (no state from it yet) the screen may be moving to another
+    // server instance; an action sent now could land on the old one and be lost. Wait for the stream.
+    const sess = session;
+    if (backup.code === sess.code && backup.snap && sub && sub.whenLive && !(await sub.whenLive(8000))) {
+      if (!quiet) toast('Reconnecting to the game. Try again in a moment.', { kind: 'error' });
+      return null;
+    }
+    if (session !== sess) return null;
+    const r = await hostAction(sess.code, sess.hostKey, Object.assign({ type }, fields), {
+      aid: () => (backup.code === sess.code ? backup.aid : null),
+    });
+    if (r && r.state) handleState(r.state, true);
     return r || { ok: true };
   } catch (e) {
     if (!quiet) toast(e.message || 'Something went wrong', { kind: 'error' });
@@ -444,6 +502,8 @@ function connect(sess) {
   if (backup.code !== sess.code) backup = loadBackup(sess.code);
   if (backup.snap) noteLiveEpoch(sess.code, backup.snap.epoch, backup.snap.esig);
   noSnap = { n: 0, since: 0 };
+  pingedEpoch = 0;
+  attachSeen = null;
   sub = subscribe(hostEventsUrl(sess.code, sess.hostKey), handleState, onStatus, {
     giveUpMs: 0, // the host screen never gives up on its own game
     params: () => streamParams(sess.code),
@@ -451,6 +511,7 @@ function connect(sess) {
     events: {
       game: (d) => noteGame(sess.code, d),
       avatar: (a) => noteAvatar(sess.code, a),
+      prove: () => pingBurst(4), // blob mode: the instance holding this stream asks the host to prove it is here
     },
   });
   startPing();
@@ -502,12 +563,31 @@ function onStatus(status, infoObj) {
 }
 
 // ------------------------------------------------------------------ state handling
-function handleState(v) {
+let staleReconnectAt = 0;
+// fromPost: the state came with an action answer (it may simply be overtaken by the stream: never reconnect for it).
+function handleState(v, fromPost = false) {
   if (!v || v.role !== 'host' || !session || v.code !== session.code) return;
   if (v.snapshot) noteSnapshot(session.code, v.snapshot, v.attachId); // blob mode backup, before any early return
+  if (v.snapshot && !fromPost) noteAttach(v);
+  if (v.snapshot) checkRebase(session);
   noSnap.n = 0;
+  if (v.snapshot) pingIfEpochRose();
   const prev = S;
-  if (prev && v.version <= prev.version) { if (v.version === prev.version) S = Object.assign({}, prev, { serverNow: v.serverNow }); return; }
+  if (prev && typeof v.epoch === 'number' && typeof prev.epoch === 'number') {
+    // Blob mode: order by (epoch, rev), never by version (a restored copy counts its versions anew). An older
+    // state is never shown; one from an older or another attachment means this stream reached a stale copy:
+    // reconnect at once (the server then asks for our snapshot instead of keeping the old one).
+    // (An action answer can be overtaken by the stream, e.g. across a planned reconnect: just dropped.)
+    const c = v.epoch !== prev.epoch ? v.epoch - prev.epoch : (v.rev | 0) - (prev.rev | 0);
+    if (c === 0) { S = Object.assign({}, prev, { serverNow: v.serverNow }); return; }
+    if (c < 0) {
+      if (!fromPost && (v.epoch < prev.epoch || (v.attachId && prev.attachId && v.attachId !== prev.attachId)) && sub && Date.now() - staleReconnectAt > 2000) {
+        staleReconnectAt = Date.now();
+        sub.reconnect();
+      }
+      return;
+    }
+  } else if (prev && v.version <= prev.version) { if (v.version === prev.version) S = Object.assign({}, prev, { serverNow: v.serverNow }); return; }
   S = v;
   if (!prev) {
     $('setup').classList.add('hidden');

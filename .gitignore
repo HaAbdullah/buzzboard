@@ -8,3 +8,6 @@ data/uploads/*
 # Boards stay on this machine (they can hold names and answers). Import them on the hosted site instead.
 data/games/*
 !data/games/.gitkeep
+
+.vercel
+.env*
